@@ -163,7 +163,7 @@ uv run --locked pytest fixtures/taskboard/seed/tests -c fixtures/taskboard/seed/
 
 ## 模型服务端配置
 
-`.env.example` 默认 `MODEL_PROVIDER=fake`，无需密钥即可生成明确标记的离线演示报告。真实分析可选 `aliyun` 或 `deepseek`，密钥只填根目录 `.env`，不放入浏览器或源码。当前本机按用户要求已配置阿里云 DeepSeek 4.1。
+本机、Compose、评测和回放的新真实生成请求统一使用阿里云 `deepseek-v4.1-flash-1017`。密钥由服务端从根目录 `.env` 读取。`.env.example` 默认选择 `MODEL_PROVIDER=fake`，供无密钥的离线演示使用。
 
 ```dotenv
 MODEL_PROVIDER=aliyun
@@ -173,7 +173,7 @@ DASHSCOPE_BASE_URL=https://<工作空间ID>.cn-beijing.maas.aliyuncs.com/compati
 DASHSCOPE_MODEL=deepseek-v4.1-flash-1017
 ```
 
-使用控制台实际工作空间与地域的 Base URL。切换供应商或修改密钥后重启 API 和 worker。若使用 DeepSeek 官方接口，改用 `MODEL_PROVIDER=deepseek` 并填写 `DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`。
+填入控制台对应工作空间的北京区 Base URL，配置后重启 API 和 worker。新任务记录实际使用的模型，历史结果可按原快照读取。知识和记忆检索的向量由本地 E5 生成。
 
 普通浏览、健康检查和自动化测试不调用真实模型。创建分析任务时独立 worker 才会按配置发起请求；真实调用会产生 API 用量。显式检查命令：
 
@@ -292,7 +292,7 @@ uv run --locked python scripts/week04_smoke.py
 
 报告支持“提取经验”，在 [长期记忆](http://127.0.0.1:3000/memories) 编辑、批准、撤销或替代经验。只有已批准、未过期且仓库/提交匹配的条目才参与后续分析，默认有效期30天。报告提供上下文压缩前后材料、预算和实际 usage 对比，草稿可本地编辑，重新打开 PR 报告会检查提交变化。
 
-新任务默认单次输入估算120,000 token、输出上限20,000 token，任务累计600,000 token。所有真实模型入口共享200元项目预算，140元提醒、180元停止新请求，按保守目录价估算；连续三次相同工具请求会在第三次执行前停止。详见 [运行限制与预算说明](docs/runtime-budget.md)。PostgreSQL checkpoint 按 run 隔离，失联后自动恢复一次，复用固定证据与已完成工具。恢复可能重复模型请求，未知 usage 明确标注。
+新任务默认单次输入估算120,000 token、输出上限32,000 token，任务累计1,000,000 token。所有真实模型入口共享300元项目预算，210元提醒、270元停止新请求，按保守目录价估算；连续三次相同工具请求会在第三次执行前停止。详见 [运行限制与预算说明](docs/runtime-budget.md)。PostgreSQL checkpoint 按 run 隔离，失联后自动恢复一次，复用固定证据与已完成工具。恢复可能重复模型请求，未知 usage 明确标注。
 
 ```powershell
 . .\scripts\env.ps1
@@ -313,9 +313,9 @@ uv run --locked python scripts/week05_smoke.py --real
 
 升级至 `0007_runtime_budget` 后重启 API、worker 和前端。工作台可展开项目预算摘要，任务中可查看分析与记忆提取的费用明细。正常浏览、健康检查和假模型不计费；旧运行显示“未纳入账本”。
 
-所有真实分析、恢复、记忆提取、探针及验收脚本都通过主数据库共享额度。费用采用阿里云北京 `deepseek-v4.1-flash` 的保守忙时目录价：输入2元/百万 token、输出8元/百万 token。120,000输入＋20,000输出为0.40元；未确认用量保留预留金额，服务重启不清零。未知报价或账本不可用时拒绝真实请求，最终费用以供应商账单为准。
+所有真实分析、恢复、记忆提取、探针及验收脚本都通过主数据库共享额度。费用采用阿里云北京 `deepseek-v4.1-flash-1017` 的保守忙时目录价：输入2元/百万 token、输出8元/百万 token。120,000输入＋32,000输出为0.496元；未确认用量保留预留金额，服务重启不清零。未知报价或账本不可用时拒绝真实请求，最终费用以供应商账单为准。
 
-完整默认值、接口、验证和兼容边界见 [统一运行限制与200元项目预算](docs/runtime-budget.md)。第21步固定评测与回归入口已完成，后续为第22步效果对照实验。
+完整默认值、接口、验证和兼容边界见 [统一运行限制与项目预算](docs/runtime-budget.md)。第21步固定评测与回归入口已完成，后续为第22步效果对照实验。
 
 ## 按问题检索长期记忆
 

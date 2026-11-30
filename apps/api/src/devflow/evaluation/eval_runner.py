@@ -11,18 +11,14 @@ from devflow.budget.runtime_policy import cost
 from devflow.core.errors import DomainError
 from devflow.core.security import redact
 from devflow.knowledge.service import lexical_terms
+from devflow.workflows.schemas import RunBudget
 
 RETRIEVAL_PROFILE = {"adapter": "snapshot-keyword-v1", "limit": 6, "min_overlap": 1}
 
 
 def evaluation_configuration(settings):
     configuration = model_configuration(settings)
-    configuration["budget"] = {
-        "max_model_calls": 6,
-        "max_tool_calls": 12,
-        "max_total_tokens": 600000,
-        "timeout_seconds": 600,
-    }
+    configuration["budget"] = RunBudget().model_dump()
     if settings.model_provider == "fake":
         configuration.update(model="fixture-demo-v1", base_url="offline")
     return configuration

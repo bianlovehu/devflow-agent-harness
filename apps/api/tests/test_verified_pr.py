@@ -1,14 +1,20 @@
 # 文件用途：覆盖 PR 出稿保留、逐条引用验收和冻结评测预算。
 import json
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
-from devflow.analysis.agent import AnalysisRunner, model_configuration
-from devflow.analysis.model_gateway import ModelReply, ScriptedModel, Usage, tool_call
+from devflow.analysis.agent import (
+    PR_COMPARE_BEHAVIOR_INSTRUCTIONS,
+    PR_EXISTING_USAGE_INSTRUCTIONS,
+    AnalysisRunner,
+)
+from devflow.analysis.model_gateway import ModelError, ModelReply, ScriptedModel, Usage, tool_call
 from devflow.analysis.pr_report import ACCEPTED_DRAFT, PR_PIPELINE, build_pr_draft, load_object
 from devflow.analysis.report_v2 import finalize_report
 from devflow.analysis.tool_gateway import ToolGateway
 from devflow.budget.runtime_policy import PUBLIC_PR_EVAL_POLICY, public_pr_eval_budget
-from devflow.core.config import Settings
+from langgraph.checkpoint.memory import InMemorySaver
 from test_agent import config, evidence, final
 
 BASE = "a" * 40
@@ -116,7 +122,7 @@ def test_token_or_loop_cutover_reserves_structured_draft_and_repair(repeat):
     replies = (
         [read] * 3
         if repeat
-        else [ModelReply(read.message, Usage(prompt_tokens=955000, total_tokens=955000))]
+        else [ModelReply(read.message, Usage(prompt_tokens=1455000, total_tokens=1455000))]
     )
     replies.extend([final({"invalid": True}), final({"findings": [finding(item)]})])
     model = ScriptedModel(replies)
@@ -138,22 +144,238 @@ def test_token_or_loop_cutover_reserves_structured_draft_and_repair(repeat):
     assert journal[ACCEPTED_DRAFT]["result"]["report"] == report["report"]
 
 
-def test_optional_review_failure_leaves_accepted_report():
+def test_existing_usage_experiment_only_changes_exploration_prompt():
+    item = patch()
+    read = tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]})
+
+    def run(investigate):
+        model = ScriptedModel([read, read, read, final({"findings": []})])
+        AnalysisRunner(
+            model,
+            context(item),
+            "pr_review",
+            "固定 PR",
+            flags(pr_investigate_existing_usage=investigate),
+        ).run()
+        return model.calls
+
+    baseline, candidate = run(False), run(True)
+    assert len(baseline) == len(candidate) == 4
+    for old, new in zip(baseline[:3], candidate[:3], strict=True):
+        assert new["tools"] == old["tools"]
+        assert PR_EXISTING_USAGE_INSTRUCTIONS in new["messages"][0]["content"]
+        assert (
+            new["messages"][0]["content"].replace(PR_EXISTING_USAGE_INSTRUCTIONS, "")
+            == old["messages"][0]["content"]
+        )
+        assert new["messages"][1:] == old["messages"][1:]
+    assert candidate[-1] == baseline[-1]
+
+
+def test_numbered_pr_draft_preserves_canonical_evidence_on_timeout_retry():
+    item = patch()
+    gateway = context(item)
+    read = tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]})
+    issue = finding(item, key_evidence=[{"source": 1, "start_line": 2, "end_line": 2}])
+    invalid = finding(
+        item,
+        title="缺少实际阅读行的发现",
+        key_evidence=[{"source": 1, "start_line": 2, "end_line": 99}],
+    )
+    model = ScriptedModel(
+        [
+            read,
+            read,
+            read,
+            ModelError("model_timeout", "超时"),
+            final({"findings": [issue, invalid]}),
+        ]
+    )
+    model.provider = "aliyun"
+    runner = AnalysisRunner(
+        model,
+        gateway,
+        "pr_review",
+        "固定 PR",
+        flags(pr_draft_evidence_check=True, pr_draft_evidence_budget=640, pr_review_thinking=False),
+    )
+
+    report = runner.run()["report"]
+
+    draft, repair = runner.trace["calls"][-2:]
+    assert draft["phase"] == "draft" and draft["thinking"] and model.calls[-2]["thinking"]
+    assert draft["evidence_budget"] == 640 and "evidence_budget" not in repair
+    assert repair["phase"] == "repair" and "thinking" not in model.calls[-1]
+    assert draft["source_ids"] == repair["source_ids"] == {"1": item["id"]}
+    assert json.loads(repair["request"][1]["content"])["evidence"][0]["source"] == 1
+    assert (
+        json.loads(repair["original_request"][1]["content"])["evidence"][0]["evidence_id"]
+        == (item["id"])
+    )
+    assert [f["title"] for f in report["findings"]] == [issue["title"]]
+    assert report["findings"][0]["evidence"] == [citation(item)]
+    assert any(invalid["title"] in note for note in report["unconfirmed"])
+
+
+@pytest.mark.parametrize(
+    "phase", ["analysis", "behavior_scan", "draft", "repair", "review", "revision"]
+)
+@pytest.mark.parametrize("profile", ["default", "override", "disabled"])
+def test_pr_review_enables_thinking_only_for_independent_draft(phase, profile):
+    item = patch()
+    model = ScriptedModel([final({"findings": []})])
+    model.provider = "aliyun"
+    options = {
+        "default": {},
+        "override": {"pr_review_thinking": False, "pr_review_thinking_phases": ["draft"]},
+        "disabled": {"pr_review_thinking": False},
+    }
+    runner = AnalysisRunner(model, context(item), "pr_review", "固定 PR", flags(**options[profile]))
+
+    runner._request_model([{"role": "user", "content": "{}"}], [], phase=phase)
+
+    expected = phase == "draft" and profile != "disabled"
+    assert model.calls[0].get("thinking", False) is expected
+    assert runner.trace["calls"][0].get("thinking", False) is expected
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_last_analysis_thinking_keeps_the_draft_settings_in_both_arms(enabled):
+    item = patch()
+    read = tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]})
+    model = ScriptedModel([read, read, final({"findings": [finding(item)]})])
+    model.provider = "aliyun"
+    budget = dict(public_pr_eval_budget(), max_model_calls=4)
+    runner = AnalysisRunner(
+        model,
+        context(item),
+        "pr_review",
+        "Review the fixed PR",
+        flags(budget=budget, pr_review_thinking_last_analysis=enabled),
+    )
+    assert runner.run()["report"]["findings"]
+    assert [call["phase"] for call in runner.trace["calls"]] == ["analysis", "analysis", "draft"]
+    assert [call.get("thinking", False) for call in model.calls] == [False, enabled, True]
+    assert model.calls[1]["tools"] and not model.calls[2]["tools"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_behavior_comparison_prompt_is_added_once_with_tools_available(enabled):
+    item = patch()
+    model = ScriptedModel(
+        [
+            tool_call(
+                "read_evidence",
+                {"repo_id": "registered", "evidence_id": item["id"], "start_line": line},
+                str(line),
+            )
+            for line in (1, 2, 3)
+        ]
+        + [final({"findings": [finding(item)]})]
+    )
+    model.provider = "aliyun"
+    budget = dict(public_pr_eval_budget(), max_model_calls=5)
+    runner = AnalysisRunner(
+        model,
+        context(item),
+        "pr_review",
+        "Review the fixed PR",
+        flags(budget=budget, pr_compare_behavior_before_draft=enabled),
+    )
+    assert runner.run()["report"]["findings"]
+    assert [call["phase"] for call in runner.trace["calls"]] == [
+        "analysis",
+        "analysis",
+        "analysis",
+        "draft",
+    ]
+    occurrences = [
+        sum(message["content"] == PR_COMPARE_BEHAVIOR_INSTRUCTIONS for message in call["messages"])
+        for call in model.calls
+    ]
+    assert occurrences == [0, int(enabled), int(enabled), 0]
+    assert [call.get("thinking", False) for call in model.calls] == [False, False, False, True]
+
+
+@pytest.mark.parametrize(
+    "enabled,budget_calls,returned",
+    [
+        (False, 2, []),
+        (True, 1, [(4, 103)]),
+        (True, 2, [(4, 103), (104, 183)]),
+    ],
+)
+def test_exp_oversized_file_read_uses_legal_pages_and_counts_each_read(
+    enabled, budget_calls, returned
+):
+    item = evidence(
+        "\n".join(f"line {line}" for line in range(1, 250)),
+        source_type="file",
+        version=HEAD,
+        path="sample.py",
+    )
+    access = {
+        "resources": [{"base_sha": BASE, "head_sha": HEAD}],
+        "code_access": {"allowed_commits": [BASE, HEAD]},
+    }
+    gateway = ToolGateway("registered", [item], {"input_version": access})
+    journal = {}
+    runner = AnalysisRunner(
+        ScriptedModel([]),
+        gateway,
+        "pr_review",
+        "Review the fixed PR",
+        flags(
+            budget={
+                "max_model_calls": 5,
+                "max_tool_calls": budget_calls,
+                "max_total_tokens": 200000,
+                "timeout_seconds": 1200,
+            },
+            budget_policy=None,
+            pr_paginate_file_reads=enabled,
+        ),
+        journal_read=journal.get,
+        journal_write=journal.__setitem__,
+    )
+    reply = tool_call(
+        "read_file",
+        {
+            "repo_id": "registered",
+            "path": item["path"],
+            "commit": HEAD,
+            "start_line": 4,
+            "limit": 180,
+        },
+    )
+    state = {"messages": [], "calls": reply.message["tool_calls"]}
+    first = runner.execute_tools(state)
+    assert first == runner.execute_tools(state)
+    assert runner.tool_calls == max(1, len(returned))
+    assert gateway.observed.get(item["id"], [])[: len(returned)] == returned
+    response = json.loads(first["messages"][0]["content"])
+    assert response["ok"] is enabled
+    if len(returned) == 2:
+        assert len(response["data"]["fragments"]) == 2
+
+
+@pytest.mark.parametrize("scan_enabled", [False, True])
+def test_optional_review_failure_leaves_accepted_report(scan_enabled):
+    from devflow.analysis.report_review import PR_LOCAL_EVIDENCE_REVIEW, review_configuration
+
     item = patch()
     gateway = context(item)
     model = ScriptedModel(
         [
             tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]}),
+            *([final({"checks": []})] if scan_enabled else []),
             final({"findings": [finding(item)], "unconfirmed": ["依赖环境未验证。"]}),
             final({"malformed_review": True}),
         ]
     )
-    settings = flags()
-    from devflow.analysis.report_review import review_configuration
-
-    settings["report_review"] = review_configuration()
+    settings = flags(pr_behavior_scan=scan_enabled, report_review=review_configuration())
     journal = {}
-    result = AnalysisRunner(
+    runner = AnalysisRunner(
         model,
         gateway,
         "pr_review",
@@ -161,8 +383,11 @@ def test_optional_review_failure_leaves_accepted_report():
         settings,
         journal_read=journal.get,
         journal_write=journal.__setitem__,
-    ).run()
+    )
+    result = runner.run()
     review = result["report_review"]
+    review_call = next(call for call in runner.trace["calls"] if call["phase"] == "review")
+    assert (PR_LOCAL_EVIDENCE_REVIEW in review_call["request"][0]["content"]) is scan_enabled
     assert review["status"] == "review_unavailable"
     assert result["report"] == journal[ACCEPTED_DRAFT]["result"]["report"]
 
@@ -314,36 +539,248 @@ def test_failed_revision_preserves_draft_and_records_phase():
     assert result["report"] == journal[ACCEPTED_DRAFT]["result"]["report"]
 
 
-@pytest.mark.parametrize("enabled", [True, False])
-def test_verified_pr_default_thinking_is_used_only_for_the_independent_draft(enabled):
-    settings_options = {} if enabled else {"pr_review_thinking": False}
-    settings = Settings(_env_file=None, **settings_options)
+def test_pilot_continues_local_timeout_pauses_shared_budget_and_resumes(tmp_path, monkeypatch):
+    from devflow.evaluation import public_pr_cli as cli
+
+    args = SimpleNamespace(output=tmp_path, material=tmp_path, action="pilot")
+    case = {"id": "pr-demo"}
+    stages = [(case, "precollected", 0), (case, "mcp", 0), (case, "precollected", 1)]
+    profile = {"offline": False, "budget": public_pr_eval_budget()}
+    materials = {"pr-demo": {"case": case}}
+    outcomes = iter(["timeout", "cost_budget_exceeded", "model_timeout"])
+    sent = []
+
+    class Ledger:
+        def summary(self):
+            return {"status": "ok"}
+
+    def execute(*args, resume):
+        assert not resume
+        result = next(outcomes)
+        sent.append(result)
+        return cli.failed_execution(result, result)
+
+    monkeypatch.setattr(cli, "prepare_material", lambda *_: {})
+    monkeypatch.setattr(cli, "queue_run", lambda *_: uuid4())
+    monkeypatch.setattr(cli, "execute", execute)
+    common = (args, stages, profile, materials, {}, {}, None, None, Ledger())
+    assert cli.run_trials(*common) == 1
+    batch = cli.frozen_record(tmp_path / "batch-pilot.json")
+    assert sent == ["timeout", "cost_budget_exceeded"]
+    assert batch["waiting"] == ["pr-demo.r1.precollected"]
+    assert batch["stop_reason"] == "cost_budget_exceeded"
+    assert cli.run_trials(*common) == 0
+    assert sent == ["timeout", "cost_budget_exceeded", "model_timeout"]
+
+
+@pytest.mark.parametrize("mode", ["valid", "invalid", "handoff", "near_budget", "forced"])
+def test_behavior_scan_hands_off_to_a_separate_draft_and_preserves_fallback(mode):
     item = patch()
+    gateway = context(item)
+    first_read = tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]})
+    check = {
+        "change": citation(item),
+        "trigger": "渲染该示例",
+        "before": "示例结束后渲染为正文",
+        "after": "后续正文留在代码块内",
+        "evidence": [citation(item, 3), citation(item, 99)],
+    }
+    snapshot = final({"checks": [check, {**check, "change": citation(item, 1)}]})
+    if mode == "near_budget":
+        replies = [
+            ModelReply(first_read.message, Usage(prompt_tokens=1455000, total_tokens=1455000)),
+        ]
+    elif mode == "forced":
+        replies = [first_read] * 3 + [snapshot]
+    elif mode in {"invalid", "handoff"}:
+        prose = ModelReply({"role": "assistant", "content": "可能的候选：正文留在代码块内。"})
+        handoff = final(
+            {
+                "checks": [
+                    {**check, "evidence": [citation(item, 3)], "verdict": "regression"},
+                    {**check, "verdict": "intended_change"},
+                    {**check, "verdict": "insufficient_evidence"},
+                ]
+            }
+        )
+        replies = [first_read, prose, handoff if mode == "handoff" else final({"bad": "scan"})]
+    else:
+        replies = [first_read, snapshot]
+    replies.append(final({"findings": [finding(item)]}))
+    model = ScriptedModel(replies)
+    journal = {}
+    runner = AnalysisRunner(
+        model,
+        gateway,
+        "pr_review",
+        "固定 PR",
+        flags(pr_behavior_scan=True),
+        journal_read=journal.get,
+        journal_write=journal.__setitem__,
+    )
+    result = runner.run()
+    scan = journal["report:behavior-scan"]
+    expected = {
+        "valid": "completed",
+        "forced": "completed",
+        "handoff": "completed",
+        "invalid": "invalid",
+        "near_budget": "skipped_budget",
+    }[mode]
+    assert scan["status"] == expected
+    call = runner.trace["calls"][-1]
+    assert not call["tools_enabled"]
+    assert call["phase"] == "draft"
+    assert journal[ACCEPTED_DRAFT]["request_key"] == call["request_key"]
+    assert result["format_repairs"] == 0
+    assert result["report"]["findings"][0]["title"] == finding(item)["title"]
+    draft_input = json.loads(call["request"][1]["content"])
+    assert draft_input["behavior_checks"] == scan["checks"]
+    if expected == "completed":
+        assert len(scan["checks"]) == 1
+        assert scan["checks"][0]["evidence"] == [citation(item, 3)]
+        assert draft_input["evidence"][0]["evidence_id"] == item["id"]
+    else:
+        assert not scan["checks"]
+    if mode in {"forced", "handoff", "invalid"}:
+        end_scan = runner.trace["calls"][-2]
+        assert end_scan["phase"] == "behavior_scan"
+        assert not end_scan["tools_enabled"]
+        if mode != "forced":
+            handoff = json.loads(end_scan["request"][1]["content"])
+            assert handoff["unverified_scan_notes"] == prose.message["content"]
+            assert "unverified_scan_notes" not in draft_input
+
+
+@pytest.mark.parametrize("omitted_line", [2, 3])
+def test_behavior_handoff_rejects_citations_omitted_from_its_request(monkeypatch, omitted_line):
+    item = patch()
+    gateway = context(item)
+
+    def crop(packets, _budget):
+        return [
+            {**packet, "lines": [line for line in packet["lines"] if line["line"] != omitted_line]}
+            for packet in packets
+        ]
+
+    monkeypatch.setattr("devflow.analysis.agent.focus_evidence", crop)
     model = ScriptedModel(
         [
             tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]}),
-            final({"invalid_draft": True}),
-            final({"findings": [finding(item)], "unconfirmed": []}),
+            ModelReply({"role": "assistant", "content": "疑似遗漏围栏。"}),
+            final(
+                {
+                    "checks": [
+                        {
+                            "change": citation(item),
+                            "trigger": "渲染受影响示例",
+                            "before": "渲染为正文",
+                            "after": "留在代码块",
+                            "evidence": [citation(item, 3)],
+                            "verdict": "regression",
+                        }
+                    ]
+                }
+            ),
+            final({"findings": [finding(item)]}),
         ]
     )
-    model.provider = "aliyun"
-    budget = config(max_model_calls=3, max_total_tokens=300000, timeout_seconds=1200)["budget"]
     runner = AnalysisRunner(
         model,
+        gateway,
+        "pr_review",
+        "固定 PR",
+        flags(pr_behavior_scan=True, pr_draft_evidence_budget=1),
+    )
+    result = runner.run()
+    assert gateway.has_read(item["id"], omitted_line, omitted_line)
+    handoff, draft = runner.trace["calls"][-2:]
+    assert handoff["phase"] == "behavior_scan"
+    assert draft["phase"] == "draft"
+    assert json.loads(draft["request"][1]["content"])["behavior_checks"] == []
+    assert result["report"]["findings"][0]["title"] == finding(item)["title"]
+
+
+def test_behavior_handoff_reuses_saved_reply_near_call_limit():
+    item = patch()
+    configuration = flags(
+        pr_behavior_scan=True,
+        budget_policy=None,
+        budget={**public_pr_eval_budget(), "max_model_calls": 5, "max_tool_calls": 6},
+    )
+    replies = [
+        tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]}),
+        ModelReply({"role": "assistant", "content": "疑似遗漏围栏。"}),
+        final(
+            {
+                "checks": [
+                    {
+                        "change": citation(item),
+                        "trigger": "渲染受影响示例",
+                        "before": "渲染为正文",
+                        "after": "留在代码块",
+                        "verdict": "regression",
+                    }
+                ]
+            }
+        ),
+    ]
+    journal = {}
+
+    def stop_after_reply(key, value):
+        journal[key] = value
+        if key == "runtime":
+            calls = value["trace"]["calls"]
+            if calls and calls[-1]["phase"] == "behavior_scan" and "response" in calls[-1]:
+                raise InterruptedError("模拟保存交接回复后中断")
+
+    resume = {
+        "checkpointer": InMemorySaver(),
+        "thread_id": "scan-handoff-replay",
+        "journal_read": journal.get,
+    }
+    with pytest.raises(InterruptedError):
+        AnalysisRunner(
+            ScriptedModel(replies),
+            context(item),
+            "pr_review",
+            "固定 PR",
+            configuration,
+            journal_write=stop_after_reply,
+            **resume,
+        ).run()
+    assert journal["runtime"]["counters"]["model_calls"] == 3
+    assert "report:behavior-scan" not in journal
+
+    resumed = AnalysisRunner(
+        ScriptedModel([final({"findings": [finding(item)]})]),
         context(item),
         "pr_review",
-        "Review the fixed PR",
-        {
-            **model_configuration(settings),
-            "budget": budget,
-            "pr_report_pipeline": settings.pr_report_pipeline,
-            "report_review": {"enabled": False},
-        },
+        "固定 PR",
+        configuration,
+        journal_write=journal.__setitem__,
+        **resume,
     )
+    result = resumed.run()
+    assert result["model_calls"] == 4
+    scan = journal["report:behavior-scan"]
+    assert scan["status"] == "completed"
+    assert [check["change"] for check in scan["checks"]] == [citation(item)]
+    request = json.loads(resumed.trace["calls"][-1]["request"][1]["content"])
+    assert request["behavior_checks"] == scan["checks"]
 
-    assert runner.run()["report"]["findings"]
-    assert [call["phase"] for call in runner.trace["calls"]] == ["analysis", "draft", "repair"]
-    assert [call.get("thinking", False) for call in model.calls] == [False, enabled, False]
-    traced_thinking = [call.get("thinking", False) for call in runner.trace["calls"]]
-    assert traced_thinking == [False, enabled, False]
-    assert not model.calls[1]["tools"]
+
+def test_scoped_file_windows_keep_full_precollected_file_access():
+    path = "src/example.py"
+    complete = evidence("a\nb\nc\nd\n", path=path, version=HEAD)
+    excerpt = evidence("\nb\nc\n", path=path, version=HEAD, start_line=2, end_line=3)
+    args = {"repo_id": "registered", "path": path, "commit": HEAD, "start_line": 2}
+    gateway = ToolGateway("registered", [excerpt, complete], {}, precollected_code_only=True)
+    result = gateway.execute("read_file", json.dumps(args))
+    assert result["ok"] and result["data"]["id"] == complete["id"]
+    assert result["data"]["end_line"] == 4
+
+    gateway = ToolGateway("registered", [excerpt], {}, precollected_code_only=True)
+    result = gateway.execute("read_file", json.dumps(args))
+    assert result["ok"] and result["data"]["end_line"] == 3
+    assert not gateway.execute("read_file", json.dumps({**args, "start_line": 1}))["ok"]

@@ -6,11 +6,12 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
 PROJECT_ROOT = Path(os.environ.get("DEVFLOW_PROJECT_ROOT", Path(__file__).resolve().parents[5]))
+CHAT_MODEL = "deepseek-v4.1-flash-1017"
 
 
 class Settings(BaseSettings):
@@ -23,12 +24,13 @@ class Settings(BaseSettings):
     data_source: Literal["fixture", "github"] = "fixture"
     fixture_storage: Literal["database", "files"] = "database"
     deepseek_api_key: SecretStr = SecretStr("")
-    deepseek_model: str = "deepseek-flash"
+    deepseek_model: str = CHAT_MODEL
     model_provider: Literal["fake", "deepseek", "aliyun"] = "fake"
     memory_recall_strategy: Literal["none", "recent", "semantic"] = "recent"
     analysis_executor: Literal["simulation", "agent"] = "agent"
     pr_report_pipeline: Literal["legacy", "verified-pr-v1"] = "verified-pr-v1"
     pr_review_thinking: bool = True
+    pr_review_behavior_scan: bool = False
     pr_review_recover_missed_findings: bool = False
     model_timeout_seconds: int = Field(default=180, ge=5, le=180)
     model_max_output_tokens: int = Field(default=32000, ge=256, le=32000)
@@ -38,7 +40,7 @@ class Settings(BaseSettings):
     budget_stop_cny: Decimal = Field(default=Decimal("270"), gt=0)
     dashscope_api_key: SecretStr = SecretStr("")
     dashscope_base_url: str = ""
-    dashscope_model: str = "deepseek-v4.1-flash-1017"
+    dashscope_model: str = CHAT_MODEL
     github_token: SecretStr = SecretStr("")
     github_timeout_seconds: int = Field(default=30, ge=1, le=60)
 
@@ -61,6 +63,13 @@ class Settings(BaseSettings):
     postgres_db: str = "devflow"
     postgres_user: str = "devflow"
     postgres_password: SecretStr = SecretStr("devflow-local")
+
+    @field_validator("deepseek_model", "dashscope_model")
+    @classmethod
+    def fixed_chat_model(cls, value):
+        if value != CHAT_MODEL:
+            raise ValueError(f"生成模型固定为 {CHAT_MODEL}")
+        return value
 
     @model_validator(mode="after")
     def ordered_budget(self):
@@ -101,6 +110,9 @@ def validate_service_configuration(settings):
     if settings.model_provider == "fake":
         return
     aliyun = settings.model_provider == "aliyun"
+    model = settings.dashscope_model if aliyun else settings.deepseek_model
+    if model != CHAT_MODEL:
+        raise ValueError(f"生成模型固定为 {CHAT_MODEL}")
     key = settings.dashscope_api_key if aliyun else settings.deepseek_api_key
     if not key.get_secret_value().strip():
         raise ValueError("真实模型模式需要在服务端配置API Key")
@@ -120,10 +132,6 @@ def validate_service_configuration(settings):
     from devflow.core.errors import DomainError
 
     try:
-        pricing(
-            settings.model_provider,
-            settings.dashscope_model if aliyun else settings.deepseek_model,
-            endpoint,
-        )
+        pricing(settings.model_provider, model, endpoint)
     except DomainError as error:
         raise ValueError(error.message) from None

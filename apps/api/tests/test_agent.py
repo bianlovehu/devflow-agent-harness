@@ -20,6 +20,7 @@ from devflow.analysis.reports import AnalysisReport, report_markdown
 from devflow.analysis.tool_gateway import ToolGateway, call_fingerprint, log_windows
 from devflow.core.config import Settings
 from devflow.core.errors import DomainError
+from pydantic import ValidationError
 
 
 def evidence(content="return list(tasks)\n", source_type="file", **updates):
@@ -346,10 +347,12 @@ def test_aliyun_uses_selected_model_endpoint_and_thinking_payload(thinking):
         dashscope_base_url="https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
     )
     model = DeepSeekModel(settings, opener=opener, ledger=StubLedger())
-    assert model.complete([], [], thinking=thinking).usage.total_tokens == 5
+    reply = model.complete([], [], thinking=thinking)
+    assert reply.usage.total_tokens == 5
     assert opener.request.full_url == settings.dashscope_base_url + "/chat/completions"
     assert opener.payload["model"] == "deepseek-v4.1-flash-1017"
     assert opener.payload["enable_thinking"] is thinking and "thinking" not in opener.payload
+    assert "reasoning_effort" not in opener.payload
 
 
 def test_aliyun_rejects_untrusted_endpoint_before_sending_secret():
@@ -362,6 +365,24 @@ def test_aliyun_rejects_untrusted_endpoint_before_sending_secret():
     with pytest.raises(ModelError) as error:
         DeepSeekModel(settings).complete([], [])
     assert error.value.code == "model_configuration_error"
+
+
+@pytest.mark.parametrize("model", ["deepseek-v4.1-flash", "deepseek-v4-pro-0813"])
+def test_aliyun_rejects_old_model_before_reserving_or_sending(model):
+    settings = Settings(_env_file=None, model_provider="aliyun").model_copy(
+        update={"dashscope_model": model}
+    )
+    gateway = DeepSeekModel(settings, ledger=object(), opener=object())
+    with pytest.raises(DomainError) as error:
+        gateway.complete([], [])
+    assert error.value.code == "model_configuration_error"
+
+
+@pytest.mark.parametrize("variable", ["DASHSCOPE_MODEL", "DEEPSEEK_MODEL"])
+def test_model_environment_override_cannot_select_another_model(monkeypatch, variable):
+    monkeypatch.setenv(variable, "deepseek-v4.1-flash")
+    with pytest.raises(ValidationError, match="deepseek-v4.1-flash-1017"):
+        Settings(_env_file=None)
 
 
 def test_fake_demo_uses_visible_evidence_and_markdown_escapes_untrusted_html():

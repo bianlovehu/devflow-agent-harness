@@ -338,17 +338,21 @@ class ToolGateway:
             if access and args.commit not in access.get("allowed_commits", []):
                 raise DomainError(403, "code_commit_denied", "只能访问本任务允许的提交")
             safe_path(args.path)
-            item = next(
-                (
-                    item
-                    for item in self.evidence.values()
-                    if (
-                        item["source_type"] == "file"
-                        and item["path"] == args.path
-                        and item["version"] == args.commit
-                    )
+            matches = [
+                item
+                for item in self.evidence.values()
+                if item["source_type"] == "file"
+                and item["path"] == args.path
+                and item["version"] == args.commit
+            ]
+            # A precollected file can also have separately bound excerpts of the same version.
+            item = max(
+                matches,
+                key=lambda entry: (
+                    entry["start_line"] <= args.start_line <= entry["end_line"],
+                    entry["end_line"] - entry["start_line"],
                 ),
-                None,
+                default=None,
             )
         else:
             item = self.evidence.get(args.evidence_id)

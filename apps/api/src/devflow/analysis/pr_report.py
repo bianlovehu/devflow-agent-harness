@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError
 
+from devflow.analysis.behavior_evidence import focus_evidence
 from devflow.analysis.report_v2 import (
     DirectEvidence,
     FindingV2,
@@ -25,6 +26,63 @@ PR_INSTRUCTIONS = (
     "先读 diff 或变更文件正文，证据足以评价当前改动时立即出稿。"
     "正常改动可以没有发现。不重复读已覆盖的片段。只输出一个 JSON 对象。"
 )
+
+
+PR_SCAN_INSTRUCTIONS = (
+    "先读 diff 和关联原文，按改动查找可达的行为回归候选。"
+    "从实际变动的分支条件、默认值或实参出发，找出跨分支的合法输入、状态或版本。"
+    "对同一个触发条件分别推导 base 和 head 的可观察结果，检查更早的分支和兜底。"
+    "每项用 change 指向实际新增或删除行，用 evidence 引用已读的行为或调用方原文，"
+    "关键环节缺失写在 missing。相同结果、既有问题和预期行为变化不列为候选。"
+    "有必要可用任务允许的工具读取；材料足够时只输出候选扫描 JSON，允许 checks 为空。"
+)
+PR_SCAN_BOUNDARY_INSTRUCTIONS = (
+    "改动新增集合大小分支或元素访问时，检查空、单个和多个元素之间的边界。"
+    "从两版共有的公开入口核对输入如何生成该集合，避免仅假定内部状态。"
+    "用触发条件写明具体入口和输入，引用集合的生成与消费，分别核对外层调用方的实际结果。"
+)
+PR_CHECK_INSTRUCTIONS = (
+    "behavior_checks 是待核对的候选。逐项对照同一个合法触发条件下 base 和 head 的实际路径。"
+    "检查更早分支、兜底和调用方反证，核实变化造成的可观察影响。"
+    "确认回归时在 explanation 写清修改前后结果，引用本任务实际读到的变更行及关键原文。"
+    "可补充证据充分的其他发现，证据不足写具体缺口，已有行为或被反证的候选省略。"
+)
+
+
+PR_INTENT_SCOPE_INSTRUCTIONS = (
+    "判定 intent 时，分别核对 PR 宣布要改变的用法和本次实际核对的用法。"
+    "只有文档、契约或测试明确要求该用法出现新的具体结果，才能用它证明 intended_change。"
+    "删掉成功断言、忽略额外输出或在注释记录失败，只证明结果发生了变化。"
+    "若同一既有用法从成功变为失败，旧断言保护过成功行为且变更说明未涵盖这个用法，"
+    "按 regression 判定，并引用证明范围差异和实际失败的原文。"
+)
+
+
+class UsageCitation(ReportContract):
+    source: int = Field(ge=1)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+
+
+class PrBehaviorCheck(ReportContract):
+    change: Citation
+    trigger: str = Field(min_length=1, max_length=500)
+    before: str = Field(min_length=1, max_length=500)
+    after: str = Field(min_length=1, max_length=500)
+    evidence: list[Citation] = Field(default_factory=list, max_length=6)
+    missing: str | None = Field(default=None, max_length=400)
+
+
+class PrBehaviorScan(ReportContract):
+    checks: list[PrBehaviorCheck] = Field(max_length=4)
+
+
+class PrHandoffCheck(PrBehaviorCheck):
+    verdict: Literal["regression", "intended_change", "unchanged", "insufficient_evidence"]
+
+
+class PrBehaviorHandoff(PrBehaviorScan):
+    checks: list[PrHandoffCheck] = Field(max_length=4)
 
 
 class PrFinding(ReportContract):
@@ -76,6 +134,141 @@ def summarize_pr(findings, gaps):
 
 def pr_schema():
     return PrDraft.model_json_schema()
+
+
+def numbered_draft_messages(messages, payload, *, evidence_budget=None, preserve_compact=True):
+    packets, source_ids = [], {}
+    for source, packet in enumerate(payload["evidence"], 1):
+        source_ids[source] = packet["evidence_id"]
+        packets.append(
+            {
+                "source": source,
+                **{key: packet[key] for key in ("source_type", "path", "version", "lines")},
+            }
+        )
+    if evidence_budget is not None:
+        packets = focus_evidence(packets, evidence_budget, preserve_compact=preserve_compact)
+        source_ids = {packet["source"]: source_ids[packet["source"]] for packet in packets}
+    numbers = {identifier: source for source, identifier in source_ids.items()}
+    visible = (
+        {packet["source"]: {line["line"] for line in packet["lines"]} for packet in packets}
+        if evidence_budget is not None
+        else None
+    )
+
+    def usable(ref):
+        source = numbers.get(ref["evidence_id"])
+        return source is not None and (
+            visible is None
+            or all(
+                line in visible[source] for line in range(ref["start_line"], ref["end_line"] + 1)
+            )
+        )
+
+    instructions, marker, raw_schema = messages[0]["content"].rpartition("\nJSON schema:\n")
+    if not marker:
+        raise ValueError("原首稿请求缺少 JSON 格式定义")
+    schema = json.loads(raw_schema)
+    schema["$defs"]["Citation"] = UsageCitation.model_json_schema()
+    request = {**payload, "evidence": packets}
+    if "behavior_checks" in request:
+        request["behavior_checks"] = [
+            {
+                **check,
+                "change": number_draft_ref(check["change"], numbers),
+                "evidence": [
+                    number_draft_ref(ref, numbers) for ref in check["evidence"] if usable(ref)
+                ],
+            }
+            for check in request["behavior_checks"]
+            if usable(check["change"])
+        ]
+    return [
+        {
+            **messages[0],
+            "content": instructions.replace("evidence_id、", "整数 source、")
+            + marker
+            + json.dumps(schema, ensure_ascii=False),
+        },
+        {**messages[1], "content": json.dumps(request, ensure_ascii=False)},
+        *messages[2:],
+    ], source_ids
+
+
+def number_draft_ref(ref, numbers):
+    return {
+        "source": numbers[ref["evidence_id"]],
+        "start_line": ref["start_line"],
+        "end_line": ref["end_line"],
+    }
+
+
+def restore_draft_refs(value, source_ids, *, visible_packets=None, original_packets=()):
+    visible = (
+        {
+            packet["source"]: {line["line"]: line["text"] for line in packet["lines"]}
+            for packet in visible_packets
+        }
+        if visible_packets is not None
+        else None
+    )
+
+    def resolve_source(source, start, end):
+        if (
+            source not in visible
+            or type(start) is not int
+            or type(end) is not int
+            or not 1 <= start <= end
+        ):
+            return None
+        numbers = range(start, end + 1)
+        width = end - start + 1
+        lines = visible[source]
+        if width <= len(lines) and all(number in lines for number in numbers):
+            return source
+        if not 1 <= source <= len(original_packets):
+            return None
+        # Window selection may retain a duplicate under another packet of the same file.
+        # Recover only an identical complete range that was actually sent under that number.
+        original = original_packets[source - 1]
+        originals = {line["line"]: line["text"] for line in original["lines"]}
+        if width > len(originals) or not all(number in originals for number in numbers):
+            return None
+        for packet in visible_packets:
+            if any(packet[key] != original[key] for key in ("source_type", "path", "version")):
+                continue
+            sent = visible[packet["source"]]
+            if all(number in sent and sent[number] == originals[number] for number in numbers):
+                return packet["source"]
+        return None
+
+    findings = value.get("findings")
+    if not isinstance(findings, list):
+        return value
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        for field in ("key_evidence", "supporting_evidence", "call_chain"):
+            refs = finding.get(field)
+            if not isinstance(refs, list):
+                continue
+            for index, ref in enumerate(refs):
+                if not isinstance(ref, dict) or type(ref.get("source")) is not int:
+                    refs[index] = {}
+                    continue
+                source = ref["source"]
+                start, end = ref.get("start_line"), ref.get("end_line")
+                if visible is not None:
+                    source = resolve_source(source, start, end)
+                    if source is None:
+                        refs[index] = {}
+                        continue
+                refs[index] = {
+                    "evidence_id": source_ids.get(source),
+                    "start_line": start,
+                    "end_line": end,
+                }
+    return value
 
 
 def load_object(content):
@@ -151,6 +344,38 @@ def is_changed_line(citation, gateway):
         elif hunk and number >= ref.citation.start_line and line.startswith(("+", "-")):
             return True
     return False
+
+
+def validated_behavior_checks(value, gateway, *, handoff=False, visible_packets=()):
+    schema = PrBehaviorHandoff if handoff else PrBehaviorScan
+    scan = schema.model_validate(value)
+    visible = {
+        (packet["evidence_id"], line["line"])
+        for packet in visible_packets
+        for line in packet["lines"]
+    }
+    checks = []
+    for check in scan.checks:
+        if isinstance(check, PrHandoffCheck) and check.verdict != "regression":
+            continue
+        if not is_changed_line(check.change, gateway):
+            continue
+        evidence = [ref for ref in check.evidence if read_citation(ref, gateway)[0] is not None]
+        if handoff and (
+            len(evidence) != len(check.evidence)
+            or any(
+                (str(ref.evidence_id), line) not in visible
+                for ref in (check.change, *evidence)
+                for line in range(ref.start_line, ref.end_line + 1)
+            )
+        ):
+            continue
+        checks.append(
+            check.model_copy(update={"evidence": evidence}).model_dump(
+                mode="json", exclude={"verdict"}
+            )
+        )
+    return checks
 
 
 def recover_pr_finding(candidate, change, gateway):

@@ -290,12 +290,12 @@ def test_worker_process_crash_retains_cost_reservation_after_recovery(context):
     assert book.summary()["unknown_requests"] == 1
 
 
-def test_missing_price_or_ledger_failure_prevents_any_http_request(context):
+def test_wrong_model_or_ledger_failure_prevents_any_http_request(context):
     opener = Opener()
     settings = real_settings(context).model_copy(update={"dashscope_model": "unpriced-model"})
     with pytest.raises(DomainError) as error:
         DeepSeekModel(settings, ledger=ledger(context), opener=opener).complete([], [])
-    assert error.value.code == "pricing_not_configured" and opener.calls == 0
+    assert error.value.code == "model_configuration_error" and opener.calls == 0
     book = ledger(context)
     with patch.object(
         context.engine, "connect", side_effect=OperationalError("private", {}, Exception())

@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from devflow.analysis.context_budget import estimate_tokens
 from devflow.budget.runtime_policy import MAX_INPUT_TOKENS, MAX_MODEL_SECONDS, MAX_OUTPUT_TOKENS
 from devflow.budget.service import get_budget_ledger
+from devflow.core.config import CHAT_MODEL
 from devflow.core.errors import DomainError
 from devflow.core.security import redact
 
@@ -122,6 +123,8 @@ class DeepSeekModel:
         self.guard, self.emit = guard, emit
 
     def complete(self, messages, tools, *, max_tokens=None, timeout=None, thinking=False):
+        if self.name != CHAT_MODEL:
+            raise DomainError(422, "model_configuration_error", f"生成模型固定为 {CHAT_MODEL}")
         messages = redact(messages)
         estimated_input = estimate_tokens(messages) + estimate_tokens(tools)
         maximum = min(self.settings.model_max_output_tokens, MAX_OUTPUT_TOKENS)
@@ -138,6 +141,8 @@ class DeepSeekModel:
         if timeout <= 0:
             raise DomainError(408, "timeout", "请求可用时间已耗尽")
         aliyun = self.provider == "aliyun"
+        if thinking and not aliyun:
+            raise ModelError("model_configuration_error", "该模型不支持此次思考模式对照")
         key = (
             (self.settings.dashscope_api_key if aliyun else self.settings.deepseek_api_key)
             .get_secret_value()

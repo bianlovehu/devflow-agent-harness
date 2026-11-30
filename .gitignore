@@ -26,10 +26,6 @@ data/
 *.log
 .DS_Store
 Thumbs.db
-# 本地评测生成记录；固定题目、判断标准和已提交的历史文件保留
-/evals/baselines/
-/evals/freezes/
-/evals/reviews/
-/evals/regressions/report-review-*.json
-# 各评测集的生成运行记录仅保留在本地
-/evals/**/runs/
+# 文档和评测数据仅保留在本地
+/docs/
+/evals/

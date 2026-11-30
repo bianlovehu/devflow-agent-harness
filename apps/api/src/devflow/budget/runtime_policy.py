@@ -6,7 +6,7 @@ from devflow.core.errors import DomainError
 
 POLICY_VERSION = "runtime-budget-v3"
 PUBLIC_PR_EVAL_POLICY = "public-pr-tokens-v1"
-PUBLIC_PR_EVAL_TOKENS = 1_000_000
+PUBLIC_PR_EVAL_TOKENS = 1_500_000
 MAX_INPUT_TOKENS = 120000
 MAX_OUTPUT_TOKENS = 32000
 MAX_TOTAL_TOKENS = 1000000
@@ -46,6 +46,7 @@ def pricing(provider, model, base_url):
     known = {
         "deepseek-v4.1-flash": ("2", "8", "2026-11-04", "deepseek-v4-1-flash"),
         "deepseek-v4.1-flash-1017": ("2", "8", "2026-11-24", "model-pricing"),
+        "deepseek-v4-pro-0813": ("9", "27", "2026-11-24", "deepseek-v4-pro"),
     }
     if provider != "aliyun" or model not in known or not beijing:
         raise DomainError(

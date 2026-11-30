@@ -177,7 +177,8 @@ def test_execution_timeout_is_persisted(context):
     candidate = worker(context)
     claimed = candidate.claim()
     with Session(context.engine) as session, session.begin():
-        session.get(RunRecord, run_id).started_at = datetime.now(UTC) - timedelta(seconds=601)
+        run = session.get(RunRecord, run_id)
+        run.started_at -= timedelta(seconds=run.configuration["budget"]["timeout_seconds"] + 1)
     candidate.execute(*claimed)
     assert read(context, run_id)["error_code"] == "timeout"
     assert "stage.started" not in event_types(context, run_id)

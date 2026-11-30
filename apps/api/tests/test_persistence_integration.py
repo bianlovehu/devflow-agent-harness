@@ -51,6 +51,7 @@ def context(tmp_path):
             "fixture_storage": "database",
             "model_provider": "fake",
             "analysis_executor": "simulation",
+            "pr_report_pipeline": "legacy",
         }
     )
     admin = create_database_engine(get_settings()).execution_options(isolation_level="AUTOCOMMIT")

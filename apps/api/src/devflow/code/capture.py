@@ -211,7 +211,7 @@ def collect(repo, commit, client, settings, guard):
         try:
             with client.code_archive(repo.full_name, commit, guard) as archive:
                 with (
-                    gzip.GzipFile(fileobj=archive) as decoded,
+                    gzip.GzipFile(fileobj=archive, mode="rb") as decoded,
                     tarfile.open(fileobj=ScanReader(decoded, guard), mode="r|") as tar,
                 ):
                     expanded, members, seen = 0, 0, set()

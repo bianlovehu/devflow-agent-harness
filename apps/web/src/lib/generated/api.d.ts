@@ -1260,7 +1260,7 @@ export interface components {
       server_version: string;
       /**
        * Startup Timeout Seconds
-       * @default 10
+       * @default 15
        */
       startup_timeout_seconds: number;
       /**
@@ -1271,7 +1271,7 @@ export interface components {
       status: "not_connected";
       /**
        * Tool Timeout Seconds
-       * @default 5
+       * @default 10
        */
       tool_timeout_seconds: number;
       /**
@@ -2533,22 +2533,22 @@ export interface components {
     RunBudget: {
       /**
        * Max Model Calls
-       * @default 6
+       * @default 15
        */
       max_model_calls: number;
       /**
        * Max Tool Calls
-       * @default 12
+       * @default 36
        */
       max_tool_calls: number;
       /**
        * Max Total Tokens
-       * @default 600000
+       * @default 1000000
        */
       max_total_tokens: number;
       /**
        * Timeout Seconds
-       * @default 600
+       * @default 1200
        */
       timeout_seconds: number;
     };
@@ -2629,6 +2629,8 @@ export interface components {
             | "timeout"
             | "input_changed"
             | "artifact_missing"
+            | "artifact_corrupt"
+            | "report_evidence_mismatch"
             | "worker_lost"
             | "internal_error"
             | "evidence_unavailable"
@@ -2636,6 +2638,8 @@ export interface components {
             | "model_balance_error"
             | "model_rate_limited"
             | "model_network_error"
+            | "model_timeout"
+            | "model_interrupted"
             | "model_format_error"
             | "model_configuration_error"
             | "loop_detected"

@@ -5,6 +5,12 @@ from uuid import UUID
 
 from pydantic import ConfigDict, Field, StringConstraints, model_validator
 
+from devflow.budget.runtime_policy import (
+    MAX_MODEL_CALLS,
+    MAX_TIMEOUT_SECONDS,
+    MAX_TOOL_CALLS,
+    MAX_TOTAL_TOKENS,
+)
 from devflow.repositories.schemas import Contract
 
 NonEmptyText = Annotated[
@@ -20,6 +26,8 @@ RunFailureCode = Literal[
     "timeout",
     "input_changed",
     "artifact_missing",
+    "artifact_corrupt",
+    "report_evidence_mismatch",
     "worker_lost",
     "internal_error",
     "evidence_unavailable",
@@ -27,6 +35,8 @@ RunFailureCode = Literal[
     "model_balance_error",
     "model_rate_limited",
     "model_network_error",
+    "model_timeout",
+    "model_interrupted",
     "model_format_error",
     "model_configuration_error",
     "loop_detected",
@@ -66,10 +76,10 @@ class MessageResponse(RecordResponse):
 
 
 class RunBudget(Contract):
-    max_model_calls: int = Field(default=6, ge=1, le=6)
-    max_tool_calls: int = Field(default=12, ge=1, le=12)
-    max_total_tokens: int = Field(default=600000, ge=1000, le=600000)
-    timeout_seconds: int = Field(default=600, ge=10, le=600)
+    max_model_calls: int = Field(default=MAX_MODEL_CALLS, ge=1, le=MAX_MODEL_CALLS)
+    max_tool_calls: int = Field(default=MAX_TOOL_CALLS, ge=1, le=MAX_TOOL_CALLS)
+    max_total_tokens: int = Field(default=MAX_TOTAL_TOKENS, ge=1000, le=MAX_TOTAL_TOKENS)
+    timeout_seconds: int = Field(default=MAX_TIMEOUT_SECONDS, ge=10, le=MAX_TIMEOUT_SECONDS)
 
 
 class RunCreate(Contract):

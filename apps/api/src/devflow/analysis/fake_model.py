@@ -12,6 +12,29 @@ class FixtureModel:
     @staticmethod
     def report_reply(report, request, fragments):
         # 只给原有演示结果补齐新格式；不增加识别规则，也不声称已做语义复核。
+        if request.get("pr_report_pipeline"):
+            candidates = [
+                {
+                    **{k: finding[k] for k in ("title", "severity", "explanation", "suggestion")},
+                    "nature": "hypothesis",
+                    "root_cause": finding["title"],
+                    "key_evidence": finding["evidence"],
+                    "prerequisites": ["仅限已读固定代码的局部条件。"],
+                    "local_impact": finding["explanation"],
+                    "severity_reason": "离线规则的演示等级。",
+                    "unconfirmed_conditions": ["需要依据当前调用方进一步核实。"],
+                }
+                for finding in report["findings"]
+            ]
+            return ModelReply(
+                {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"findings": candidates, "unconfirmed": report["unconfirmed"]},
+                        ensure_ascii=False,
+                    ),
+                }
+            )
         if request.get("report_version") == "2":
             report.update(report_version="2", boundary_claims=[])
             for finding in report["findings"]:
@@ -105,6 +128,16 @@ class FixtureModel:
 
     def complete(self, messages, tools, **kwargs):
         request = json.loads(messages[1]["content"])
+        if request.get("phase") in {"draft", "repair"}:
+            return ModelReply(
+                {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"findings": [], "unconfirmed": ["离线模拟仅演示报告流程。"]},
+                        ensure_ascii=False,
+                    ),
+                }
+            )
         if request.get("phase") == "review":
             # 只演示复核记录格式；不增加新的规则来替代真实模型复核。
             return ModelReply(

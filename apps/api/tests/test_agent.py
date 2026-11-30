@@ -17,7 +17,7 @@ from devflow.analysis.model_gateway import (
     tool_call,
 )
 from devflow.analysis.reports import AnalysisReport, report_markdown
-from devflow.analysis.tool_gateway import ToolGateway, log_windows
+from devflow.analysis.tool_gateway import ToolGateway, call_fingerprint, log_windows
 from devflow.core.config import Settings
 from devflow.core.errors import DomainError
 
@@ -133,6 +133,70 @@ def test_tool_paging_duplicate_detection_and_exact_observed_ranges():
     assert result["data"]["lines"][1] == {"line": 2, "text": "two"}
     assert tools.execute("read_evidence", args)["duplicate"]
     assert tools.observed[item["id"]] == [(1, 2), (1, 2)]
+
+
+@pytest.mark.parametrize(
+    "bounds,start,end",
+    [
+        ({}, 1, 60),
+        ({"start_line": 3, "end_line": 3}, 3, 3),
+        ({"start_line": 3, "end_line": 4, "limit": 7}, 3, 4),
+        ({"start_line": 3, "end_line": 8, "limit": 2}, 3, 4),
+        ({"end_line": 150}, 1, 100),
+        ({"start_line": 109, "end_line": 150}, 109, 110),
+    ],
+)
+def test_evidence_read_caps_inclusive_range(bounds, start, end):
+    item = evidence("line\n" * 110)
+    tools = gateway(item)
+    required = {"repo_id": "registered", "evidence_id": item["id"]}
+    raw = json.dumps({**required, **bounds})
+    reply = tools.execute("read_evidence", raw)
+    assert [line["line"] for line in reply["data"]["lines"]] == list(range(start, end + 1))
+    assert tools.observed[item["id"]] == [(start, end)]
+    assert reply["data"]["next_line"] == (end + 1 if end < 110 else None)
+    if "end_line" in bounds and end < 110:
+        paging = json.dumps({**required, "start_line": start, "limit": end - start + 1})
+        assert call_fingerprint("read_evidence", raw) == call_fingerprint("read_evidence", paging)
+        assert tools.execute("read_evidence", paging)["duplicate"]
+
+
+@pytest.mark.parametrize(
+    "bounds,field,code",
+    [
+        ({"start_line": 2, "end_line": 1}, "end_line", "invalid_tool_arguments"),
+        ({"end_line": "2"}, "end_line", "invalid_tool_arguments"),
+        ({"start_line": 0}, "start_line", "invalid_tool_arguments"),
+        ({"limit": 101}, "limit", "invalid_tool_arguments"),
+        ({"start_line": 2}, "start_line", "invalid_line_range"),
+    ],
+)
+def test_invalid_evidence_range_gives_a_repairable_error(bounds, field, code):
+    item = evidence()
+    tools = gateway(item)
+    reply = tools.execute(
+        "read_evidence",
+        json.dumps({"repo_id": "registered", "evidence_id": item["id"], **bounds}),
+    )
+    assert not reply["ok"] and reply["error"]["code"] == code
+    assert field in reply["error"]["message"] and '"end_line":12' in reply["error"]["message"]
+    assert not tools.observed
+
+
+def test_evidence_range_keeps_binding_truncation_and_log_interface():
+    item = evidence("first\n" + "x" * 8000 + "\nthird", "log")
+    tools = gateway(item)
+    request = {"repo_id": "registered", "evidence_id": item["id"], "end_line": 3}
+    reply = tools.execute("read_evidence", json.dumps(request))
+    assert reply["data"]["end_line"] == 1 and reply["data"]["next_line"] == 2
+    assert tools.observed == {item["id"]: [(1, 1)]}
+    wrong_id = tools.execute("read_evidence", json.dumps({**request, "evidence_id": "other"}))
+    assert wrong_id["error"]["code"] == "tool_evidence_not_found"
+    foreign = tools.execute("read_evidence", json.dumps({**request, "repo_id": "other"}))
+    assert foreign["error"]["code"] == "tool_repository_denied"
+    unchanged = tools.execute("read_log", json.dumps(request))
+    assert unchanged["error"]["code"] == "invalid_tool_arguments"
+    assert tools.observed == {item["id"]: [(1, 1)]}
 
 
 def test_long_line_and_metadata_have_explicit_limits():
@@ -257,7 +321,8 @@ def test_model_http_errors_are_classified_and_never_retried(status, code):
     assert "private" not in error.value.message and "secret" not in error.value.message
 
 
-def test_aliyun_uses_selected_model_endpoint_and_non_thinking_payload():
+@pytest.mark.parametrize("thinking", [False, True])
+def test_aliyun_uses_selected_model_endpoint_and_thinking_payload(thinking):
     class Opener:
         def open(self, request, timeout):
             self.request = request
@@ -281,10 +346,10 @@ def test_aliyun_uses_selected_model_endpoint_and_non_thinking_payload():
         dashscope_base_url="https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
     )
     model = DeepSeekModel(settings, opener=opener, ledger=StubLedger())
-    assert model.complete([], []).usage.total_tokens == 5
+    assert model.complete([], [], thinking=thinking).usage.total_tokens == 5
     assert opener.request.full_url == settings.dashscope_base_url + "/chat/completions"
-    assert opener.payload["model"] == "deepseek-v4.1-flash"
-    assert opener.payload["enable_thinking"] is False and "thinking" not in opener.payload
+    assert opener.payload["model"] == "deepseek-v4.1-flash-1017"
+    assert opener.payload["enable_thinking"] is thinking and "thinking" not in opener.payload
 
 
 def test_aliyun_rejects_untrusted_endpoint_before_sending_secret():

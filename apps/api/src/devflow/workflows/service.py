@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from devflow import __version__
 from devflow.analysis.agent import model_configuration
+from devflow.analysis.pr_report import PR_PIPELINE
 from devflow.core.config import Settings
 from devflow.core.errors import DomainError
 from devflow.core.security import redact
@@ -262,6 +263,11 @@ def create_run(
                     else {}
                 ),
                 **model_configuration(settings),
+                **(
+                    {"pr_report_pipeline": PR_PIPELINE}
+                    if data.task_type == "pr_review" and settings.pr_report_pipeline == PR_PIPELINE
+                    else {}
+                ),
                 "budget": data.budget.model_dump(),
             }
             message = append_message(session, conversation.id, data.question)

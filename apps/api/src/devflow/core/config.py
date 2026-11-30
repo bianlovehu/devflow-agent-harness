@@ -27,15 +27,18 @@ class Settings(BaseSettings):
     model_provider: Literal["fake", "deepseek", "aliyun"] = "fake"
     memory_recall_strategy: Literal["none", "recent", "semantic"] = "recent"
     analysis_executor: Literal["simulation", "agent"] = "agent"
-    model_timeout_seconds: int = Field(default=90, ge=5, le=180)
-    model_max_output_tokens: int = Field(default=20000, ge=256, le=20000)
+    pr_report_pipeline: Literal["legacy", "verified-pr-v1"] = "verified-pr-v1"
+    pr_review_thinking: bool = True
+    pr_review_recover_missed_findings: bool = False
+    model_timeout_seconds: int = Field(default=180, ge=5, le=180)
+    model_max_output_tokens: int = Field(default=32000, ge=256, le=32000)
     context_input_tokens: int = Field(default=120000, ge=2000, le=120000)
-    budget_total_cny: Decimal = Field(default=Decimal("200"), gt=0)
-    budget_warning_cny: Decimal = Field(default=Decimal("140"), ge=0)
-    budget_stop_cny: Decimal = Field(default=Decimal("180"), gt=0)
+    budget_total_cny: Decimal = Field(default=Decimal("300"), gt=0)
+    budget_warning_cny: Decimal = Field(default=Decimal("210"), ge=0)
+    budget_stop_cny: Decimal = Field(default=Decimal("270"), gt=0)
     dashscope_api_key: SecretStr = SecretStr("")
     dashscope_base_url: str = ""
-    dashscope_model: str = "deepseek-v4.1-flash"
+    dashscope_model: str = "deepseek-v4.1-flash-1017"
     github_token: SecretStr = SecretStr("")
     github_timeout_seconds: int = Field(default=30, ge=1, le=60)
 
@@ -45,8 +48,8 @@ class Settings(BaseSettings):
     code_max_bytes: int = Field(default=50 * 1024 * 1024, ge=1, le=50 * 1024 * 1024)
     code_prepare_seconds: int = Field(default=180, ge=1, le=180)
 
-    mcp_startup_timeout_seconds: float = Field(default=10, ge=0.1, le=10)
-    mcp_tool_timeout_seconds: float = Field(default=5, ge=0.1, le=5)
+    mcp_startup_timeout_seconds: float = Field(default=15, ge=0.1, le=15)
+    mcp_tool_timeout_seconds: float = Field(default=10, ge=0.1, le=10)
 
     worker_lease_seconds: int = Field(default=30, ge=10, le=300)
     worker_poll_seconds: float = Field(default=1, ge=0.1, le=30)

@@ -94,6 +94,42 @@ def test_one_review_is_advice_and_does_not_mark_the_report_correct():
     assert model.calls[-1]["tools"] == []
 
 
+@pytest.mark.parametrize("second_start", [2, 3, 4])
+def test_review_citation_across_pages_detects_unread_gaps(second_start):
+    item, tools, value = setup(content="one\ntwo\nthree\nfour")
+    tools.observed = {}
+    for start, end in [(second_start, 4), (1, 2)]:
+        answer = tools.execute(
+            "read_evidence",
+            json.dumps(
+                {
+                    "repo_id": "registered",
+                    "evidence_id": item["id"],
+                    "start_line": start,
+                    "end_line": end,
+                }
+            ),
+        )
+        assert answer["ok"]
+        if start == second_start:
+            # A resumed journal loads saved pages as JSON lists before the next read.
+            tools.observed[item["id"]][0] = [start, end]
+    verdict = review(value)
+    verdict["decisions"][0]["evidence"] = [
+        {"evidence_id": item["id"], "start_line": 1, "end_line": 4}
+    ]
+    parsed = ReviewDraft.model_validate(verdict)
+    original = finalize_report(ReportDraftV2.model_validate(value), tools, "pr_review")
+    runner = AnalysisRunner(ScriptedModel([]), tools, "pr_review", "审查", config())
+    reviewer = BoundedReportReview(runner)
+    if second_start == 4:
+        with pytest.raises(ValueError, match="未被工具实际读取"):
+            reviewer.validate_review(parsed, original)
+    else:
+        reviewer.validate_review(parsed, original)
+    assert tools.observed[item["id"]] == [[second_start, 4], (1, 2)]
+
+
 @pytest.mark.parametrize("mutation", ["identity", "version", "unread", "metadata", "truncation"])
 def test_deterministic_failure_prevents_review_spending(mutation):
     item, tools, value = setup()

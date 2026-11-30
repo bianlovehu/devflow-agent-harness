@@ -32,8 +32,8 @@ class CodeMCPInfo(Contract):
     server_name: str = "devflow-code-evidence"
     server_version: str = "1.0.0"
     contract_version: str = "code-evidence-v1"
-    startup_timeout_seconds: float = 10
-    tool_timeout_seconds: float = 5
+    startup_timeout_seconds: float = 15
+    tool_timeout_seconds: float = 10
 
 
 class RuntimeInfo(Contract):

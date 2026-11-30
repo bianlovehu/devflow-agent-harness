@@ -8,6 +8,16 @@ from typing import Literal
 from pydantic import Field, ValidationError, model_validator
 
 from devflow.analysis.model_gateway import ModelReply, Usage
+from devflow.analysis.pr_report import (
+    PR_INSTRUCTIONS,
+    PrRecoveryRevision,
+    PrRevision,
+    build_pr_draft,
+    is_changed_line,
+    load_object,
+    recover_pr_finding,
+    summarize_pr,
+)
 from devflow.analysis.report_v2 import (
     FindingV2,
     ReportDraftV2,
@@ -18,7 +28,7 @@ from devflow.analysis.report_v2 import (
     validate_report_v2,
 )
 from devflow.analysis.reports import Citation, ReportContract, validate_citations
-from devflow.analysis.tool_gateway import TOOLS, definitions, evidence_signature, original_lines
+from devflow.analysis.tool_gateway import TOOLS, evidence_signature, original_lines
 from devflow.core.errors import DomainError
 from devflow.core.security import redact
 
@@ -61,6 +71,23 @@ keep内容保持原意；remove对象删除；downgrade对象明确列缺口；n
 元数据缺失写未知，不能断言原始日志截断、空库、系统可达性或历史故障复发。
 没有文档依据时，不强制要求返回空、报错或某种具体实现。无需拒答原文已经明确支持的政策或局部事实。
 原文存在不证明你的修改正确；本轮修改不会自动继承复核通过状态。不能把建议写成已执行的检查。
+"""
+
+
+PR_MISSED_CHECK_PROMPT = """再独立检查首稿可能漏掉的真实回归，最多输出两条 missed_checks。
+每条从实际新增或删除的 diff 行出发，选择一个可达输入、状态或环境版本。
+分别写明同一场景下修改前、修改后的可观察行为。状态改动要核对读取条件和实际写入时机。
+检查依赖接口时要定位实际调用和适用版本。用明确的输入代入表达式，并对照测试用例是否真的走该分支。
+未证实的步骤写 missing，必要时用 reads 请求核对具体函数或调用位置。未发现候选则给空列表。
+首稿已经确认的缺陷、既有行为、预期内设计变化和泛泛的测试覆盖建议均无需提出。
+"""
+PR_RECOVERY_PROMPT = """可以补回 missed_checks 中经过核实的漏报，并保留对原发现的改稿规则。
+recovered 中每项的 check_index 指向对应检查下标。确认后才用 fact。
+逐项核对同一触发条件下的 base/head 行为和可观察影响。若改动前也有该问题、发现被反证，
+或仍缺乏关键前提，请省略这条。不要声称执行了测试。
+每条补回发现的 key_evidence 必须包含检查提供的 change 引用，
+并在 key_evidence 或 call_chain 引用能验证实际行为的本次文件正文。
+首稿已经确认的发现不要重复添加。
 """
 
 
@@ -131,9 +158,27 @@ class ReviewDraft(ReportContract):
             not d.reason.strip() or not (d.evidence or d.metadata_evidence) for d in self.decisions
         ):
             raise ValueError("复核意见需要具体原因及证据，不能仅自我打分")
-        if self.reads and not any(d.action == "need_evidence" for d in self.decisions):
+        if self.reads and not self.needs_evidence():
             raise ValueError("只有需补证据的意见才能请求补查")
         return self
+
+    def needs_evidence(self):
+        return any(d.action == "need_evidence" for d in self.decisions)
+
+
+class MissedPrCheck(ReportContract):
+    change: Citation
+    trigger: str = Field(min_length=1, max_length=700)
+    before: str = Field(min_length=1, max_length=700)
+    after: str = Field(min_length=1, max_length=700)
+    missing: str | None = Field(default=None, max_length=500)
+
+
+class PrReviewDraft(ReviewDraft):
+    missed_checks: list[MissedPrCheck] = Field(default_factory=list, max_length=2)
+
+    def needs_evidence(self):
+        return bool(self.missed_checks) or super().needs_evidence()
 
 
 class RevisionDraft(ReportContract):
@@ -162,7 +207,7 @@ class ReportReviewRecord(ReportContract):
     notes: list[str]
 
 
-def review_configuration():
+def review_configuration(*, recover_missed_pr_findings=False):
     return {
         "enabled": True,
         "version": REVIEW_VERSION,
@@ -173,6 +218,7 @@ def review_configuration():
         "max_reads": 3,
         "max_revision_calls": 1,
         "synchronize_summary": True,
+        **({"recover_missed_pr_findings": True} if recover_missed_pr_findings else {}),
     }
 
 
@@ -265,7 +311,7 @@ class BoundedReportReview:
 
     def available(self):
         self.runner.check()
-        if self.runner.model_calls >= self.runner.budget["max_model_calls"]:
+        if self.runner.model_limit_reached():
             raise DomainError(422, "budget_exceeded", "剩余调用次数不足，保留证据缺口")
         if self.runner.timeout_seconds - (time.monotonic() - self.runner.started) < 5:
             raise DomainError(422, "budget_exceeded", "剩余时间不足，保留证据缺口")
@@ -326,7 +372,7 @@ class BoundedReportReview:
             if index < len(state["results"]):
                 continue
             self.available()
-            if self.runner.tool_calls >= self.runner.budget["max_tool_calls"]:
+            if self.runner.tool_limit_reached():
                 raise DomainError(422, "budget_exceeded", "补查工具次数不足，保留证据缺口")
             call = {
                 "id": f"review-read-{index}",
@@ -338,6 +384,7 @@ class BoundedReportReview:
                     {"role": "user", "content": self.state["input_report_sha256"] + ":supplement"}
                 ],
                 "calls": [call],
+                **({"review_read": True} if self.runner.verified_pr else {}),
             }
             result = self.runner.execute_tools(payload)["messages"][-1]
             tool_result = json.loads(result["content"])
@@ -358,7 +405,21 @@ class BoundedReportReview:
         )
         self.save()
 
-    def assemble(self, original, decisions, revision=None):
+    def recover_findings(self, candidates, checks):
+        verified = []
+        used = set()
+        for candidate in candidates:
+            index = candidate.check_index
+            if index in used or not 0 <= index < len(checks):
+                continue
+            change = Citation.model_validate(checks[index]["change"])
+            finding = recover_pr_finding(candidate, change, self.gateway)
+            if finding is not None:
+                verified.append(finding)
+                used.add(index)
+        return verified
+
+    def assemble(self, original, decisions, revision=None, *, recovered=()):
         draft = draft_of(original)
         by_target = {d.target: d for d in decisions}
         changed_finding = self.policy.get("synchronize_summary", False) and any(
@@ -408,6 +469,12 @@ class BoundedReportReview:
                 )[:30]
                 finding.reachability = "unknown"
             kept.append(finding)
+        known = {f.root_cause.strip().casefold() for f in kept}
+        for finding in recovered:
+            cause = finding.root_cause.strip().casefold()
+            if cause not in known and len(kept) < 20:
+                kept.append(finding)
+                known.add(cause)
         draft.findings = kept
         if revision is None:
             if changed_finding:
@@ -439,13 +506,19 @@ class BoundedReportReview:
             for c in draft.boundary_claims
             if c.kind != "reading_incomplete" or not states[str(c.evidence_id)].reading_complete
         ]
-        return finalize_report(
+        if self.runner.verified_pr:
+            draft.summary = summarize_pr(draft.findings, draft.unconfirmed)
+        report = finalize_report(
             ReportDraftV2.model_validate(draft.model_dump()), self.gateway, original.task_type
         )
+        if self.runner.verified_pr:
+            report.summary = summarize_pr(report.findings, report.unconfirmed)
+        return report
 
     def run(self):
         if self.state.get("_done"):
             return self.record()
+        recovery_enabled = self.runner.verified_pr and self.policy.get("recover_missed_pr_findings")
         if not self.state:
             original = self.runner.report
             triggers = []
@@ -455,6 +528,15 @@ class BoundedReportReview:
                 f.unconfirmed_conditions or f.nature == "hypothesis" for f in original.findings
             ):
                 triggers.append("evidence_gaps")
+            if (
+                recovery_enabled
+                and not any(f.nature == "fact" and f.severity != "info" for f in original.findings)
+                and any(
+                    ranges and self.gateway.evidence[key]["source_type"] == "diff"
+                    for key, ranges in self.gateway.observed.items()
+                )
+            ):
+                triggers.append("no_confirmed_finding")
             try:
                 checked = deterministic_check(original, self.gateway, self.runner.task_type)
             except ValueError as exc:
@@ -492,12 +574,14 @@ class BoundedReportReview:
         if not self.state["triggers"]:
             self.state["status"] = "skipped_low_risk"
             return self.finish(original)
+        review_schema = PrReviewDraft if recovery_enabled else ReviewDraft
         try:
             if not self.state["decisions"]:
                 self.runner.emit("report.review_started", {"label": "对照证据复核报告"})
                 reply = self.call_once(
                     "review",
-                    self.policy["prompt"],
+                    self.policy["prompt"]
+                    + ("\n" + PR_MISSED_CHECK_PROMPT if recovery_enabled else ""),
                     {
                         "report": self.state["initial_report"],
                         "targets": targets(original),
@@ -507,15 +591,28 @@ class BoundedReportReview:
                         "evidence": observed_packets(self.gateway),
                         "catalog": self.gateway.catalog()[:30],
                         "catalog_limited": len(self.gateway.evidence) > 30,
-                        "read_tools": definitions(),
+                        "read_tools": self.gateway.model_tools(),
                     },
-                    ReviewDraft,
+                    review_schema,
                 )
-                review = ReviewDraft.model_validate_json(reply.message.get("content") or "")
+                review = review_schema.model_validate_json(reply.message.get("content") or "")
                 self.validate_review(review, original)
-                self.state["decisions"] = review.model_dump(mode="json")["decisions"]
-                self.state["_reads"] = review.model_dump(mode="json")["reads"]
+                packet = review.model_dump(mode="json")
+                self.state["decisions"] = packet["decisions"]
+                if isinstance(review, PrReviewDraft):
+                    self.state["_missed_checks"] = [
+                        item.model_dump(mode="json")
+                        for item in review.missed_checks
+                        if is_changed_line(item.change, self.gateway)
+                    ]
+                self.state["_reads"] = (
+                    packet["reads"]
+                    if self.state.get("_missed_checks")
+                    or any(d.action == "need_evidence" for d in review.decisions)
+                    else []
+                )
                 self.save()
+            checks = self.state.get("_missed_checks", [])
             decisions = [ReviewDecision.model_validate(d) for d in self.state["decisions"]]
             requests = [ReadRequest.model_validate(r) for r in self.state.get("_reads", [])]
             if requests:
@@ -534,44 +631,93 @@ class BoundedReportReview:
                         raise
                     self.state["supplement"].update(status="skipped_budget", reason=exc.code)
                     self.save()
-            changed = any(d.action != "keep" for d in decisions)
-            revision = None
-            if changed:
+            if checks or any(d.action != "keep" for d in decisions):
                 try:
                     reply = self.call_once(
                         "revision",
-                        self.policy["revision_prompt"],
+                        (
+                            PR_INSTRUCTIONS
+                            + (
+                                "使用 finding_origins 保留被修改原发现的原下标。"
+                                + PR_RECOVERY_PROMPT
+                                if checks
+                                else "只能修改复核指出的原发现，使用 finding_origins 保留其原下标。"
+                            )
+                            if self.runner.verified_pr
+                            else self.policy["revision_prompt"]
+                        ),
                         {
                             "original": self.state["initial_report"],
                             "decisions": self.state["decisions"],
+                            **({"missed_checks": checks} if checks else {}),
                             "supplement": self.state["supplement"],
                             "metadata": self.gateway.metadata,
                             "evidence_facts": evidence_facts(self.gateway).model_dump(mode="json"),
                             "evidence": observed_packets(self.gateway),
                         },
-                        RevisionDraft,
+                        PrRecoveryRevision
+                        if checks
+                        else PrRevision
+                        if self.runner.verified_pr
+                        else RevisionDraft,
                     )
-                    revision = RevisionDraft.model_validate_json(reply.message.get("content") or "")
-                    updated = self.assemble(original, decisions, revision)
+                    content = reply.message.get("content") or ""
+                    recovered = []
+                    if self.runner.verified_pr:
+                        value = load_object(content)
+                        fields = {"report", "finding_origins"} | (
+                            {"recovered"} if checks else set()
+                        )
+                        if (
+                            set(value) - fields
+                            or "finding_origins" not in value
+                            or not isinstance(value.get("report"), dict)
+                        ):
+                            raise ValueError("改稿缺少原发现下标或报告")
+                        if checks:
+                            parsed = PrRecoveryRevision.model_validate(value)
+                            recovered = self.recover_findings(parsed.recovered, checks)
+                        revision = RevisionDraft(
+                            report=build_pr_draft(value["report"], self.gateway, strict_items=True),
+                            finding_origins=value["finding_origins"],
+                        )
+                    else:
+                        revision = RevisionDraft.model_validate_json(content)
+                    updated = self.assemble(original, decisions, revision, recovered=recovered)
                     self.state["revision"] = {"status": "completed"}
+                    if checks:
+                        self.state["revision"]["missed_checks"] = checks
                 except (ValidationError, ValueError, OptionalUnavailable, DomainError) as exc:
-                    if isinstance(exc, DomainError) and not self.optional_error(exc):
+                    if isinstance(exc, DomainError) and not (
+                        self.runner.verified_pr or self.optional_error(exc)
+                    ):
                         raise
                     self.state["revision"] = {
                         "status": "unavailable",
                         "reason": getattr(exc, "code", type(exc).__name__),
                     }
+                    if self.runner.verified_pr:
+                        self.state["_stop"] = {
+                            "stop_phase": "revision",
+                            "stop_reason": getattr(exc, "code", "revision_invalid"),
+                        }
                     self.state["notes"].append(
-                        "修改未完成，保守删除或降级无依据内容，并保留证据缺口。"
+                        "修改未完成，保留已核验首稿。"
+                        if self.runner.verified_pr
+                        else "修改未完成，保守处理未核实的内容。"
                     )
-                    updated = self.assemble(original, decisions)
+                    updated = (
+                        original if self.runner.verified_pr else self.assemble(original, decisions)
+                    )
             else:
                 updated = original
             self.state["status"] = "completed"
             self.runner.emit("report.review_completed", {"label": "复核意见已记录，仍需另行核对"})
             return self.finish(updated)
         except (ValidationError, ValueError, OptionalUnavailable, DomainError) as exc:
-            if isinstance(exc, DomainError) and not self.optional_error(exc):
+            if isinstance(exc, DomainError) and not (
+                self.runner.verified_pr or self.optional_error(exc)
+            ):
                 raise
             self.state["status"] = (
                 "skipped_budget"
@@ -582,6 +728,12 @@ class BoundedReportReview:
             self.state["notes"].append(
                 "复核未完成，原结论仍需另行核查：" + getattr(exc, "code", type(exc).__name__)
             )
+            if self.runner.verified_pr:
+                self.state["_stop"] = {
+                    "stop_phase": "review",
+                    "stop_reason": getattr(exc, "code", "review_invalid"),
+                }
+                return self.finish(original)
             draft = draft_of(original)
             draft.unconfirmed = [*draft.unconfirmed[:19], self.state["notes"][-1]]
             return self.finish(finalize_report(draft, self.gateway, original.task_type))

@@ -19,12 +19,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def agent_run(context, task="pr_review", target="102", model_factory=None):
+def agent_run(
+    context, task="pr_review", target="102", model_factory=None, *, report_pipeline="legacy"
+):
     settings = context.settings.model_copy(
         update={
             "analysis_executor": "agent",
             "model_provider": "fake",
             "simulation_step_seconds": 0,
+            "pr_report_pipeline": report_pipeline,
         }
     )
     from devflow.main import app

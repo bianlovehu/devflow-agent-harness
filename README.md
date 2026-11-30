@@ -170,7 +170,7 @@ MODEL_PROVIDER=aliyun
 ANALYSIS_EXECUTOR=agent
 DASHSCOPE_API_KEY=
 DASHSCOPE_BASE_URL=https://<工作空间ID>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1
-DASHSCOPE_MODEL=deepseek-v4.1-flash
+DASHSCOPE_MODEL=deepseek-v4.1-flash-1017
 ```
 
 使用控制台实际工作空间与地域的 Base URL。切换供应商或修改密钥后重启 API 和 worker。若使用 DeepSeek 官方接口，改用 `MODEL_PROVIDER=deepseek` 并填写 `DEEPSEEK_API_KEY`、`DEEPSEEK_MODEL`。

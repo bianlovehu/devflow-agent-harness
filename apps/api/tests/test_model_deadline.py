@@ -51,7 +51,7 @@ def test_total_deadline_stops_slow_transport_and_keeps_unknown_usage(where):
     try:
         with pytest.raises(ModelError) as exc:
             model.complete([], [], timeout=0.08)
-        assert exc.value.code == "model_network_error"
+        assert exc.value.code == "model_timeout"
         assert time.monotonic() - started < 1.5
         assert opener.calls == 1 and len(ledger.finished) == 1
         assert ledger.finished[0]["usage"] is None and ledger.finished[0]["sent"] is True

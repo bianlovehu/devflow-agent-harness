@@ -121,7 +121,7 @@ class DeepSeekModel:
         self.ledger, self.purpose, self.run_id, self.source = ledger, purpose, run_id, source
         self.guard, self.emit = guard, emit
 
-    def complete(self, messages, tools, *, max_tokens=None, timeout=None):
+    def complete(self, messages, tools, *, max_tokens=None, timeout=None, thinking=False):
         messages = redact(messages)
         estimated_input = estimate_tokens(messages) + estimate_tokens(tools)
         maximum = min(self.settings.model_max_output_tokens, MAX_OUTPUT_TOKENS)
@@ -173,7 +173,7 @@ class DeepSeekModel:
             "max_tokens": max_tokens,
         }
         if aliyun:
-            payload["enable_thinking"] = False
+            payload["enable_thinking"] = thinking
         else:
             payload["thinking"] = {"type": "disabled"}
         if tools:
@@ -270,8 +270,12 @@ class DeepSeekModel:
                 429: ("model_rate_limited", "模型请求受到限流，请稍后手动重试"),
             }.get(error.code, ("model_network_error", "模型服务请求失败"))
             raise ModelError(code, message) from None
-        except (URLError, OSError, TimeoutError):
-            raise ModelError("model_network_error", "模型连接失败或超时") from None
+        except TimeoutError:
+            raise ModelError("model_timeout", "模型请求达到单次时限") from None
+        except (URLError, OSError) as error:
+            if isinstance(getattr(error, "reason", None), TimeoutError):
+                raise ModelError("model_timeout", "模型请求达到单次时限") from None
+            raise ModelError("model_network_error", "模型连接失败") from None
         except (ValueError, KeyError, IndexError, TypeError, ValidationError):
             raise ModelError("model_format_error", "模型响应格式不符合约定", usage=usage) from None
         except DomainError as error:

@@ -22,7 +22,7 @@ from devflow.repositories.github_client import GitHubClient
 from devflow.storage.models import ArtifactRecord, CodeFile, CodeSnapshot, RepositoryRecord
 
 POLICY = "code-text-v1"
-SEARCH_SECONDS = 5.0
+SEARCH_SECONDS = 10.0
 logger = logging.getLogger(__name__)
 
 

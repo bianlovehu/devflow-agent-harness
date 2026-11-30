@@ -5,7 +5,7 @@ import re
 import time
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from devflow.core.errors import DomainError
 from devflow.core.security import redact
@@ -32,6 +32,25 @@ class ReadArgs(ToolArgs):
     evidence_id: str = Field(min_length=1, max_length=80)
     start_line: int = Field(default=1, ge=1, le=10000000)
     limit: int = Field(default=60, ge=1, le=100)
+
+
+class EvidenceReadArgs(ReadArgs):
+    end_line: int | None = Field(default=None, ge=1, le=10000000, exclude=True)
+
+    @field_validator("end_line")
+    @classmethod
+    def end_at_or_after_start(cls, value, info):
+        if value is not None and value < info.data.get("start_line", 1):
+            raise ValueError("end_line must be at or after start_line")
+        return value
+
+    @model_validator(mode="after")
+    def normalize_page(self):
+        if self.end_line is not None:
+            span = self.end_line - self.start_line + 1
+            cap = self.limit if "limit" in self.model_fields_set else 100
+            self.limit = min(span, cap)
+        return self
 
 
 class FileArgs(ToolArgs):
@@ -70,7 +89,12 @@ TOOLS = {
         "在本任务固定提交中做字面量搜索，返回最多20个片段或路径；命中不证明调用关系。",
     ),
     "get_pr": (OverviewArgs, "获取固定版本 PR 元数据及证据目录，offset/limit 分页。"),
-    "read_evidence": (ReadArgs, "按证据 ID 和原始行号读取 diff、资料或日志片段。"),
+    "read_evidence": (
+        EvidenceReadArgs,
+        "按证据 ID 读取 diff、资料或日志片段。可用 start_line 和 limit 分页，"
+        "或指定包含在内的 end_line。"
+        "同时指定时取较短范围，最多读 100 行。",
+    ),
     "read_file": (FileArgs, "读取任务允许提交的代码片段，支持未修改文件；必须使用完整 commit。"),
     "get_ci": (OverviewArgs, "获取固定 CI 状态和日志目录；PR 仅返回相同 head 的已采集 CI。"),
     "read_log": (LogArgs, "提取日志错误块及前后文，或按原始行号分页；保留全文制品指针。"),
@@ -97,17 +121,47 @@ def call_fingerprint(name, arguments):
     return hashlib.sha256((name + "\n" + canonical).encode()).hexdigest()
 
 
-def definitions():
+def evidence_argument_message(error=None):
+    fields = set(EvidenceReadArgs.model_fields)
+    invalid = {}
+    for issue in (
+        error.errors(include_url=False, include_context=False, include_input=False) if error else []
+    ):
+        field = issue["loc"][0] if issue["loc"] else None
+        if field in fields:
+            invalid[field] = {
+                "missing": "必填",
+                "int_type": "需要整数",
+                "string_type": "需要字符串",
+                "value_error": "不能早于 start_line",
+            }.get(issue["type"], "超出允许范围")
+        elif issue["type"] == "extra_forbidden":
+            invalid["额外字段"] = "只接受工具定义中的字段"
+    reason = "，".join(f"{field} {problem}" for field, problem in invalid.items())
+    if not reason:
+        reason = "start_line 超出保存范围" if error is None else "需要符合工具定义的 JSON 对象"
+    return (
+        f"{reason}。请用目录中的 repo_id 和 evidence_id，并从已保存的行开始。"
+        '例如 {"repo_id":"示例仓库","evidence_id":"目录中的编号","start_line":1,"end_line":12}。'
+    )
+
+
+def definitions(*, precollected_code_only=False):
     return [
         {
             "type": "function",
             "function": {
                 "name": name,
-                "description": description,
+                "description": (
+                    "按完整 commit 读取当前任务已采集的改动文件片段。"
+                    if precollected_code_only and name == "read_file"
+                    else description
+                ),
                 "parameters": schema.model_json_schema(),
             },
         }
         for name, (schema, description) in TOOLS.items()
+        if not precollected_code_only or name not in {"list_code_tree", "search_code"}
     ]
 
 
@@ -161,16 +215,22 @@ class ToolGateway:
         emit=lambda *_: None,
         knowledge_search=None,
         code_access=None,
+        precollected_code_only=False,
     ):
         self.repo_id = repo_id
         self.evidence = {item["id"]: item for item in evidence}
+        self.initial_evidence = frozenset(self.evidence)
         self.bindings = {key: evidence_signature(item) for key, item in self.evidence.items()}
         self.metadata = metadata
         self.guard, self.emit = guard, emit
         self.observed = {}
         self.cache = {}
         self.knowledge_search = knowledge_search
-        self.code_access = code_access
+        self.code_access = None if precollected_code_only else code_access
+        self.precollected_code_only = precollected_code_only
+
+    def model_tools(self):
+        return definitions(precollected_code_only=self.precollected_code_only)
 
     def _descriptor(self, item):
         return {
@@ -320,6 +380,18 @@ class ToolGateway:
                 }
         return self._read(item, args.start_line, args.limit)
 
+    def has_read(self, evidence_id, start, end):
+        if start > end:
+            return False
+        # Preserve the original reads for auditing. A citation may span contiguous pages.
+        for left, right in sorted(self.observed.get(evidence_id, ()), key=lambda page: page[0]):
+            if left > start:
+                break
+            if right >= end:
+                return True
+            start = max(start, right + 1)
+        return False
+
     def _mark_observed(self, result):
         if isinstance(result, dict):
             if "lines" in result and "id" in result:
@@ -363,13 +435,23 @@ class ToolGateway:
             self.cache[key] = result
             self._mark_observed(result)
             response = {"ok": True, "duplicate": duplicate, "data": result}
-        except ValidationError:
+        except ValidationError as error:
+            message = (
+                evidence_argument_message(error)
+                if name == "read_evidence"
+                else "工具参数不符合 schema"
+            )
             response = {
                 "ok": False,
-                "error": {"code": "invalid_tool_arguments", "message": "工具参数不符合 schema"},
+                "error": {"code": "invalid_tool_arguments", "message": message},
             }
         except DomainError as error:
-            response = {"ok": False, "error": {"code": error.code, "message": error.message}}
+            message = (
+                evidence_argument_message()
+                if name == "read_evidence" and error.code == "invalid_line_range"
+                else error.message
+            )
+            response = {"ok": False, "error": {"code": error.code, "message": message}}
         self.emit(
             "tool.completed",
             {

@@ -4,14 +4,16 @@ from urllib.parse import urlsplit
 
 from devflow.core.errors import DomainError
 
-POLICY_VERSION = "runtime-budget-v1"
+POLICY_VERSION = "runtime-budget-v3"
+PUBLIC_PR_EVAL_POLICY = "public-pr-tokens-v1"
+PUBLIC_PR_EVAL_TOKENS = 1_000_000
 MAX_INPUT_TOKENS = 120000
-MAX_OUTPUT_TOKENS = 20000
-MAX_TOTAL_TOKENS = 600000
-MAX_MODEL_CALLS = 6
-MAX_TOOL_CALLS = 12
-MAX_TIMEOUT_SECONDS = 600
-MAX_MODEL_SECONDS = 90
+MAX_OUTPUT_TOKENS = 32000
+MAX_TOTAL_TOKENS = 1000000
+MAX_MODEL_CALLS = 15
+MAX_TOOL_CALLS = 36
+MAX_TIMEOUT_SECONDS = 1200
+MAX_MODEL_SECONDS = 180
 REPEAT_LIMIT = 3
 MONEY_QUANTUM = Decimal("0.00000001")
 
@@ -29,23 +31,37 @@ def limits():
     }
 
 
+def public_pr_eval_budget():
+    return {
+        "max_model_calls": None,
+        "max_tool_calls": None,
+        "max_total_tokens": PUBLIC_PR_EVAL_TOKENS,
+        "timeout_seconds": MAX_TIMEOUT_SECONDS,
+    }
+
+
 def pricing(provider, model, base_url):
     host = urlsplit(base_url).hostname or ""
     beijing = host == "dashscope.aliyuncs.com" or host.endswith(".cn-beijing.maas.aliyuncs.com")
-    if provider != "aliyun" or model != "deepseek-v4.1-flash" or not beijing:
+    known = {
+        "deepseek-v4.1-flash": ("2", "8", "2026-11-04", "deepseek-v4-1-flash"),
+        "deepseek-v4.1-flash-1017": ("2", "8", "2026-11-24", "model-pricing"),
+    }
+    if provider != "aliyun" or model not in known or not beijing:
         raise DomainError(
             422, "pricing_not_configured", "当前模型或地域没有已核查报价，真实请求未发送"
         )
+    input_rate, output_rate, verified_on, model_page = known[model]
     return {
-        "version": "aliyun-beijing-deepseek-v4.1-flash-2026-11-04",
+        "version": f"aliyun-beijing-{model}-{verified_on}",
         "provider": provider,
         "model": model,
         "region": "cn-beijing",
         "currency": "CNY",
-        "input_per_million": "2",
-        "output_per_million": "8",
-        "source": "https://help.aliyun.com/zh/model-studio/deepseek-v4-1-flash",
-        "verified_on": "2026-11-04",
+        "input_per_million": input_rate,
+        "output_per_million": output_rate,
+        "source": f"https://help.aliyun.com/zh/model-studio/{model_page}",
+        "verified_on": verified_on,
         "basis": "忙时目录价；不抵扣缓存、优惠或免费额度",
     }
 

@@ -43,7 +43,7 @@ def reserve(book, **changes):
     return book.reserve(
         **{
             "provider": "aliyun",
-            "model": "deepseek-v4.1-flash",
+            "model": "deepseek-v4.1-flash-1017",
             "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
             "estimated_input": 120000,
             "output_limit": 20000,
@@ -114,14 +114,14 @@ def test_budget_read_is_non_mutating_and_settlement_is_exact_idempotent(context)
 
 def test_warning_once_and_stop_line_includes_reservations(context):
     book = ledger(context)
-    seed(context, "139.6")
+    seed(context, "209.6")
     first = reserve(book)
     assert first["warning"]
     book.finish(first["request_id"], sent=False)
     assert not reserve(book)["warning"]
     with book.transaction() as session:
-        book.account(session).settled_cny = Decimal("179.2")
-    second = reserve(book)  # 179.2 已结算 + 两笔各0.4预留 == 180，允许。
+        book.account(session).settled_cny = Decimal("269.2")
+    second = reserve(book)  # 269.2 已结算 + 两笔各0.4预留 == 270，允许。
     assert book.summary()["status"] == "blocked"
     with pytest.raises(DomainError) as error:
         reserve(book, estimated_input=1, output_limit=1)
@@ -130,7 +130,7 @@ def test_warning_once_and_stop_line_includes_reservations(context):
 
 
 def test_concurrent_reservations_cannot_overspend(context):
-    seed(context, "179.6")
+    seed(context, "269.6")
 
     def attempt(_):
         try:
@@ -215,7 +215,7 @@ def test_all_model_purposes_and_temporary_analysis_settings_share_primary_ledger
 
 def test_blocked_worker_and_memory_extraction_preserve_reports_and_do_not_send(context):
     previous = completed(context)
-    seed(context, "180")
+    seed(context, "270")
     settings = real_settings(context)
     app.dependency_overrides[get_settings] = lambda: settings
     body = persistence.create_target(context)
@@ -306,7 +306,7 @@ def test_missing_price_or_ledger_failure_prevents_any_http_request(context):
 
 
 def test_actual_usage_above_reservation_is_recorded_and_next_request_is_blocked(context):
-    seed(context, "179.99")
+    seed(context, "269.99")
     book = ledger(context)
     receipt = reserve(book, estimated_input=1, output_limit=1)
     book.dispatch(receipt["request_id"])
@@ -314,14 +314,14 @@ def test_actual_usage_above_reservation_is_recorded_and_next_request_is_blocked(
         receipt["request_id"],
         Usage(prompt_tokens=100000, completion_tokens=20000, total_tokens=120000),
     )
-    assert Decimal(book.summary()["settled_cny"]) == Decimal("180.35")
+    assert Decimal(book.summary()["settled_cny"]) == Decimal("270.35")
     with pytest.raises(DomainError) as error:
         reserve(book)
     assert error.value.code == "cost_budget_exceeded"
 
 
 def test_actual_usage_crossing_warning_line_notifies_once(context):
-    seed(context, "139.9998")
+    seed(context, "209.9998")
     notifications = []
     model = DeepSeekModel(
         real_settings(context),
@@ -330,6 +330,6 @@ def test_actual_usage_crossing_warning_line_notifies_once(context):
         emit=lambda name, payload: notifications.append(name),
     )
     reply = model.complete([], [], max_tokens=1)
-    assert Decimal(ledger(context).summary()["settled_cny"]) == Decimal("140.00016")
+    assert Decimal(ledger(context).summary()["settled_cny"]) == Decimal("210.00016")
     assert notifications == ["budget.warning"]
     assert ledger(context).finish(reply.request_id, reply.usage) is None

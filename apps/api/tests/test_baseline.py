@@ -77,7 +77,7 @@ def test_uncompressed_and_budgeted_use_same_evidence_and_measurable_context_chan
         case,
         settings,
         history=history,
-        configuration_updates={"context_mode": "budgeted", "context_input_tokens": 20000},
+        configuration_updates={"context_mode": "budgeted", "context_input_tokens": 30000},
     )
     assert full["error"] is None and budgeted["error"] is None
     assert full["evidence"] == budgeted["evidence"]

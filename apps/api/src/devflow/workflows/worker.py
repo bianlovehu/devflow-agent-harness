@@ -14,7 +14,10 @@ from sqlalchemy.orm import Session
 from devflow.analysis.agent import AnalysisRunner
 from devflow.analysis.fake_model import FixtureModel
 from devflow.analysis.model_gateway import DeepSeekModel
+from devflow.analysis.pr_report import ACCEPTED_DRAFT, PR_PIPELINE
+from devflow.analysis.report_review import digest
 from devflow.analysis.tool_gateway import ToolGateway
+from devflow.budget.runtime_policy import MAX_MODEL_SECONDS, MAX_TIMEOUT_SECONDS
 from devflow.core.config import get_settings, validate_service_configuration
 from devflow.core.errors import DomainError
 from devflow.core.security import redact
@@ -91,7 +94,7 @@ class Worker:
             if run.cancel_requested_at is not None:
                 raise RunCancelled()
             if now >= run.started_at + timedelta(
-                seconds=min(run.configuration["budget"]["timeout_seconds"], 600)
+                seconds=min(run.configuration["budget"]["timeout_seconds"], MAX_TIMEOUT_SECONDS)
             ):
                 raise RunTimedOut()
         return run, now
@@ -216,7 +219,7 @@ class Worker:
 
     def _journal_write(self, run_id, token, key, value):
         with Session(self.engine) as session, session.begin():
-            self._owned(session, run_id, token, check_stop=False)
+            self._owned(session, run_id, token, check_stop=key == ACCEPTED_DRAFT)
             record = session.get(RunJournal, (run_id, key))
             if record is None:
                 session.add(RunJournal(run_id=run_id, key=key, payload=redact(value)))
@@ -230,6 +233,81 @@ class Worker:
             self.stop.wait(min(0.2, max(0, end - time.monotonic())))
         self.guard(run_id, token)
 
+    def _saved_pr_result(self, session, run, reason):
+        if run.configuration.get("pr_report_pipeline") != PR_PIPELINE:
+            return None
+        if reason in {
+            "artifact_missing",
+            "artifact_corrupt",
+            "input_changed",
+            "report_evidence_mismatch",
+        }:
+            return None
+        accepted = session.get(RunJournal, (run.id, ACCEPTED_DRAFT))
+        if accepted is None:
+            return None
+        value = accepted.payload
+        result = dict(value["result"])
+        initial = result["report"]
+        if digest(initial) != value["sha256"]:
+            return None
+        if value["input_version"]["resources"] != run.input_version["resources"]:
+            return None
+        try:
+            for evidence_id in value["observed"]:
+                item_id = uuid.UUID(evidence_id)
+                if not session.get(RunEvidenceRecord, (run.id, item_id)):
+                    return None
+                item = session.get(EvidenceRecord, item_id)
+                artifact = session.get(ArtifactRecord, item.artifact_id) if item else None
+                if artifact is None:
+                    return None
+                self.store.read_text(artifact.storage_key, artifact.sha256)
+        except DomainError:
+            return None
+        report = dict(initial)
+        note = f"复核未完成，保留已核验首稿。原因 {reason}。"
+        report["unconfirmed"] = [*report["unconfirmed"][:19], note]
+        runtime = session.get(RunJournal, (run.id, "runtime"))
+        trace = runtime.payload.get("trace", {}) if runtime else {}
+        counters = runtime.payload.get("counters", {}) if runtime else {}
+        calls = trace.get("calls", [])
+        usage = result["usage"]
+        stop_code = reason or "worker_lost"
+        result.update(
+            report=report,
+            input_version=value["input_version"],
+            model_calls=counters.get("model_calls", result["model_calls"]),
+            tool_calls=counters.get("tool_calls", result["tool_calls"]),
+            usage={k: counters.get(k, n) for k, n in usage.items()},
+            stop_phase=next(
+                (c["phase"] for c in reversed(calls) if c["phase"] in {"review", "revision"}),
+                "review",
+            ),
+            stop_reason=stop_code,
+            report_review={
+                "version": run.configuration["report_review"]["version"],
+                "status": "review_unavailable",
+                "triggers": [],
+                "input_report_sha256": value["sha256"],
+                "output_report_sha256": digest(report),
+                "initial_report": initial,
+                "initial_usage": usage,
+                "initial_duration_ms": value["duration_ms"],
+                "initial_observed": value["observed"],
+                "initial_tool_calls": value["result"]["tool_calls"],
+                "deterministic": {"status": "passed"},
+                "decisions": [],
+                "review_calls": sum(c["phase"] == "review" for c in calls),
+                "supplement_rounds": 0,
+                "revision_calls": sum(c["phase"] == "revision" for c in calls),
+                "supplement": {"status": "unavailable", "reason": stop_code, "results": []},
+                "revision": {"status": "unavailable", "reason": stop_code},
+                "notes": [note],
+            },
+        )
+        return result
+
     def _finish(self, run_id, token, status, *, result=None, code=None, message=None):
         with Session(self.engine) as session, session.begin():
             run, now = self._owned(session, run_id, token, check_stop=False)
@@ -237,9 +315,13 @@ class Worker:
             if run.cancel_requested_at is not None:
                 status, code, message, result = "cancelled", None, None, None
             elif now >= run.started_at + timedelta(
-                seconds=min(run.configuration["budget"]["timeout_seconds"], 600)
+                seconds=min(run.configuration["budget"]["timeout_seconds"], MAX_TIMEOUT_SECONDS)
             ):
                 status, code, message, result = "failed", "timeout", "任务达到总时长限制", None
+            if status in {"failed", "needs_attention"}:
+                saved = self._saved_pr_result(session, run, code)
+                if saved is not None:
+                    status, code, message, result = "succeeded", None, None, saved
             if status == "failed" and run.recovery_count:
                 status = "needs_attention"
             run.status = status
@@ -285,7 +367,11 @@ class Worker:
             for key, configured, fallback in [
                 ("context_input_tokens", self.settings.context_input_tokens, 12000),
                 ("max_output_tokens", self.settings.model_max_output_tokens, 2000),
-                ("model_timeout_seconds", min(self.settings.model_timeout_seconds, 90), 90),
+                (
+                    "model_timeout_seconds",
+                    min(self.settings.model_timeout_seconds, MAX_MODEL_SECONDS),
+                    90,
+                ),
             ]:
                 configuration[key] = min(configuration.get(key, fallback), configured)
             items = []
@@ -303,11 +389,14 @@ class Worker:
                         "content": self.store.read_text(artifact.storage_key, artifact.sha256),
                     }
                 )
-            snapshots = []
+            snapshots, changed_paths = [], set()
             for resource in run.input_version["resources"]:
                 if resource.get("snapshot_id"):
                     snapshot = session.get(ResourceSnapshot, uuid.UUID(resource["snapshot_id"]))
                     payload = snapshot.payload
+                    changed_paths.update(
+                        row["path"] for row in payload.get("coverage", []) if "path" in row
+                    )
                     # 避免把完整代码/日志塞进初始消息，正文只能通过工具按预算读取。
                     metadata = payload.get("metadata", payload)
                     snapshots.append(
@@ -372,7 +461,9 @@ class Worker:
                 time.monotonic()
                 + (
                     run.started_at
-                    + timedelta(seconds=min(configuration["budget"]["timeout_seconds"], 600))
+                    + timedelta(
+                        seconds=min(configuration["budget"]["timeout_seconds"], MAX_TIMEOUT_SECONDS)
+                    )
                     - now
                 ).total_seconds()
             )
@@ -522,9 +613,10 @@ class Worker:
         from devflow.code.mcp_client import CodeMCPClient
         from devflow.code.tasks import operation
 
+        precollected_code_only = configuration.get("precollected_code_only", False)
         code_client = (
             CodeMCPClient(self, run_id, token, deadline=deadline)
-            if configuration.get("code_backend") == "mcp-stdio-v1"
+            if not precollected_code_only and configuration.get("code_backend") == "mcp-stdio-v1"
             else None
         )
 
@@ -533,6 +625,7 @@ class Worker:
             items,
             {
                 "resources": snapshots,
+                **({"changed_paths": sorted(changed_paths)} if changed_paths else {}),
                 "input_version": input_version,
                 "version_kind": "fixture_snapshot; not a remote Git commit"
                 if source == "fixture"
@@ -541,6 +634,7 @@ class Worker:
             guard=guard,
             emit=emit,
             knowledge_search=knowledge_search,
+            precollected_code_only=precollected_code_only,
             code_access=lambda name, args: operation(
                 self, run_id, token, name, args, mcp_client=code_client
             ),
@@ -591,18 +685,18 @@ class Worker:
                 runner.trace["code_mcp"] = {**code_client.info, "calls": code_client.records}
             # 取消或超时也保留已发生的调用；仍强制校验租约，不允许旧 worker 写入。
             trace = json.dumps(runner.trace, ensure_ascii=False, indent=2)
-            key, digest, size = self.store.put_text(trace)
+            key, trace_hash, size = self.store.put_text(trace)
             with Session(self.engine) as session, session.begin():
                 self._owned(session, run_id, token, check_stop=False)
                 artifact = session.scalar(
                     select(ArtifactRecord).where(
-                        ArtifactRecord.repo_id == repo_id, ArtifactRecord.sha256 == digest
+                        ArtifactRecord.repo_id == repo_id, ArtifactRecord.sha256 == trace_hash
                     )
                 )
                 if artifact is None:
                     artifact = ArtifactRecord(
                         repo_id=repo_id,
-                        sha256=digest,
+                        sha256=trace_hash,
                         size_bytes=size,
                         media_type="application/json",
                         storage_key=key,
@@ -648,8 +742,6 @@ class Worker:
                 "采集范围不完整，请核查固定输入中的 warnings 和元数据制品。"
             )
         if result.get("report_review") is not None:
-            from devflow.analysis.report_review import digest
-
             result["report_review"]["output_report_sha256"] = digest(result["report"])
         result.update(
             {
@@ -695,6 +787,16 @@ class Worker:
         thread = threading.Thread(target=pulse, daemon=True)
         thread.start()
         try:
+            with Session(self.engine) as session:
+                queued = session.get(RunRecord, run_id)
+                accepted = (
+                    queued
+                    and queued.recovery_count
+                    and session.get(RunJournal, (run_id, ACCEPTED_DRAFT))
+                )
+            if accepted:
+                self._finish(run_id, token, "needs_attention", code="worker_lost")
+                return
             self._event(
                 run_id, token, "stage.started", {"stage": "evidence", "label": "固定版本与证据"}
             )
@@ -765,7 +867,8 @@ class Worker:
             if executor == "agent":
                 from devflow.code.tasks import prepare_run
 
-                prepare_run(self, run_id, token)
+                if not run.configuration.get("precollected_code_only", False):
+                    prepare_run(self, run_id, token)
                 if missing_logs:
                     self._finish(
                         run_id,
@@ -825,6 +928,8 @@ class Worker:
                 in {
                     "input_changed",
                     "artifact_missing",
+                    "artifact_corrupt",
+                    "report_evidence_mismatch",
                     "timeout",
                     "budget_exceeded",
                     "tool_error",

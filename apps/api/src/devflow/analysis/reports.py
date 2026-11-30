@@ -70,10 +70,7 @@ def validate_citations(report, gateway, task_type):
                 item["start_line"] <= citation.start_line <= citation.end_line <= item["end_line"]
             ):
                 raise ValueError("引用不属于当前任务证据或行号越界")
-            if not any(
-                start <= citation.start_line <= citation.end_line <= end
-                for start, end in gateway.observed.get(key, [])
-            ):
+            if not gateway.has_read(key, citation.start_line, citation.end_line):
                 raise ValueError("引用片段未被工具实际读取")
 
 

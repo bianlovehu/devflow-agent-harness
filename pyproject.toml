@@ -39,6 +39,7 @@ packages = ["apps/api/src/devflow"]
 
 [tool.pytest.ini_options]
 testpaths = ["apps/api/tests"]
+pythonpath = ["."]
 addopts = "-ra"
 
 [tool.ruff]

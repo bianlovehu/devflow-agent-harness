@@ -36,6 +36,10 @@ jobs:
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 恢复固定版本的评测测试数据
+        run: git archive c098d193ce3b32ca95d9594884757b5a761ca61a evals/devflow-v1 evals/memory-v1 evals/fixtures | tar -x
       - name: 安装项目指定的 Python
         uses: actions/setup-python@v6
         with:

@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import Field, ValidationError, model_validator
 
+from devflow.analysis.ci_report import CI_PIPELINE_INSTRUCTIONS, CiRevision, build_ci_draft
 from devflow.analysis.model_gateway import ModelReply, Usage
 from devflow.analysis.pr_report import (
     PR_INSTRUCTIONS,
@@ -19,11 +20,13 @@ from devflow.analysis.pr_report import (
     summarize_pr,
 )
 from devflow.analysis.report_v2 import (
+    CIReportDraft,
     FindingV2,
     ReportDraftV2,
     ReportV2,
     evidence_facts,
     finalize_report,
+    materialize_ci_report,
     parse_report,
     validate_report_v2,
 )
@@ -191,6 +194,10 @@ class PrReviewDraft(ReviewDraft):
 class RevisionDraft(ReportContract):
     report: ReportDraftV2
     finding_origins: list[int] = Field(max_length=20)
+
+
+class CIRevisionDraft(RevisionDraft):
+    report: CIReportDraft
 
 
 class ReportReviewRecord(ReportContract):
@@ -452,18 +459,25 @@ class BoundedReportReview:
                 "unconfirmed",
                 "scope",
             ):
-                decision = by_target.get("answer" if name == "answer_evidence" else name)
+                evidence_target = "failure_stage" if draft.task_type == "ci_debug" else "answer"
+                decision = by_target.get(evidence_target if name == "answer_evidence" else name)
                 if (decision and decision.action != "keep") or (
                     name == "summary" and changed_finding
                 ):
                     setattr(draft, name, deepcopy(getattr(revision.report, name)))
         kept = []
+        advice = draft.merge_recommendation
+        blocker = advice.blocking_cause if advice else None
         for index, finding in enumerate(draft.findings):
             decision = by_target[f"finding:{index}"]
             if decision.action == "remove":
                 continue
             if decision.action != "keep" and index in replacements:
                 finding = deepcopy(replacements[index])
+                if blocker and original.findings[index].root_cause == blocker:
+                    draft.merge_recommendation = advice.model_copy(
+                        update={"blocking_cause": finding.root_cause}
+                    )
             if decision.action == "downgrade" or (
                 decision.action == "need_evidence"
                 and not self.state["supplement"].get("new_evidence")
@@ -499,6 +513,8 @@ class BoundedReportReview:
                     draft.summary = "原摘要含待确认内容，请结合已读证据和未确认事项核查。"
                 elif decision.target == "failure_stage":
                     draft.failure_stage = "未知"
+                    if draft.task_type == "ci_debug":
+                        draft.answer_evidence = []
                 elif decision.target == "verification_steps":
                     draft.verification_steps = ["先补齐复核记录指出的材料，再按实际接口约定验证。"]
                 elif decision.target == "suggestions":
@@ -653,6 +669,13 @@ class BoundedReportReview:
                             )
                             if self.runner.verified_pr
                             else self.policy["revision_prompt"]
+                            + (
+                                "\n" + CI_PIPELINE_INSTRUCTIONS
+                                if self.runner.verified_ci
+                                else " CI 的 direct_evidence 只选原始行号，服务端回填引文。"
+                                if original.task_type == "ci_debug"
+                                else ""
+                            )
                         ),
                         {
                             "original": self.state["initial_report"],
@@ -667,6 +690,10 @@ class BoundedReportReview:
                         if checks
                         else PrRevision
                         if self.runner.verified_pr
+                        else CiRevision
+                        if self.runner.verified_ci
+                        else CIRevisionDraft
+                        if original.task_type == "ci_debug"
                         else RevisionDraft,
                     )
                     content = reply.message.get("content") or ""
@@ -688,6 +715,27 @@ class BoundedReportReview:
                         revision = RevisionDraft(
                             report=build_pr_draft(value["report"], self.gateway, strict_items=True),
                             finding_origins=value["finding_origins"],
+                        )
+                    elif self.runner.verified_ci:
+                        value = load_object(content)
+                        if (
+                            set(value) - {"report", "finding_origins"}
+                            or "finding_origins" not in value
+                            or not isinstance(value.get("report"), dict)
+                        ):
+                            raise ValueError("CI 改稿缺少原发现下标或报告")
+                        ci_draft, _ = build_ci_draft(
+                            value["report"], self.gateway, allow_empty_findings=True
+                        )
+                        revision = RevisionDraft(
+                            report=ci_draft,
+                            finding_origins=value["finding_origins"],
+                        )
+                    elif original.task_type == "ci_debug":
+                        parsed = CIRevisionDraft.model_validate_json(content)
+                        revision = RevisionDraft(
+                            report=materialize_ci_report(parsed.report, self.gateway),
+                            finding_origins=parsed.finding_origins,
                         )
                     else:
                         revision = RevisionDraft.model_validate_json(content)

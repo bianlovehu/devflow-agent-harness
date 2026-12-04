@@ -251,6 +251,9 @@ def queue_run(
     thinking_last_analysis=False,
     compare_behavior_before_draft=False,
     paginate_file_reads=False,
+    verify_evidence_gap=False,
+    gap_follow_through=False,
+    gap_switch_scenario=False,
     draft_evidence_check=False,
     draft_evidence_budget=None,
 ):
@@ -303,6 +306,9 @@ def queue_run(
                 **({"pr_review_thinking_phases": list(thinking_phases)} if thinking_phases else {}),
                 **({"pr_review_thinking_last_analysis": True} if thinking_last_analysis else {}),
                 **({"pr_paginate_file_reads": True} if paginate_file_reads else {}),
+                **({"pr_verify_evidence_gap": True} if verify_evidence_gap else {}),
+                **({"pr_gap_follow_through": True} if gap_follow_through else {}),
+                **({"pr_gap_switch_scenario": True} if gap_switch_scenario else {}),
                 **(
                     {"pr_compare_behavior_before_draft": True}
                     if compare_behavior_before_draft
@@ -497,6 +503,25 @@ def execute(
             "status": run.status,
             "error_code": run.error_code,
             "error_message": run.error_message,
+            "error_category": (
+                "none"
+                if run.error_code is None
+                else "lease_lost"
+                if interrupted and run.heartbeat_at is not None
+                else "interrupted"
+                if run.error_code == "interrupted"
+                else "format_validation"
+                if run.error_code == "model_format_error"
+                else "budget"
+                if run.error_code in {"budget_exceeded", "cost_budget_exceeded"}
+                else "timeout"
+                if run.error_code in {"timeout", "model_timeout"}
+                else "provider"
+                if run.error_code.startswith("model_")
+                else "runtime"
+            ),
+            "heartbeat_at": run.heartbeat_at.isoformat() if run.heartbeat_at else None,
+            "lease_expires_at": run.lease_expires_at.isoformat() if run.lease_expires_at else None,
             "duration_ms": round((run.finished_at - run.started_at).total_seconds() * 1000)
             if run.finished_at and run.started_at
             else None,

@@ -114,6 +114,30 @@ def test_missing_call_chain_keeps_local_impact_only():
     assert "缺少当前版本的调用方" in issue.unconfirmed_conditions[0]
 
 
+@pytest.mark.parametrize(("index", "decision"), [(0, "insufficient"), (1, "hold")])
+def test_merge_advice_resolves_original_index_before_filtering(index, decision):
+    item = patch()
+    gateway = context(item)
+    gateway.execute(
+        "read_evidence", json.dumps({"repo_id": "registered", "evidence_id": item["id"]})
+    )
+    value = {
+        "findings": [
+            finding(item, title="未读证据", key_evidence=[citation(item, 9)]),
+            finding(item, severity="medium"),
+        ],
+        "merge_recommendation": {
+            "decision": "hold",
+            "reason": "旧用法出现回归",
+            "blocking_finding": index,
+        },
+    }
+    report = finalize_report(build_pr_draft(value, gateway), gateway, "pr_review")
+    assert report.merge_recommendation.decision == decision
+    if decision == "hold":
+        assert report.merge_recommendation.blocking_cause == report.findings[0].root_cause
+
+
 @pytest.mark.parametrize("repeat", [False, True])
 def test_token_or_loop_cutover_reserves_structured_draft_and_repair(repeat):
     item = patch()
@@ -295,6 +319,142 @@ def test_behavior_comparison_prompt_is_added_once_with_tools_available(enabled):
     ]
     assert occurrences == [0, int(enabled), int(enabled), 0]
     assert [call.get("thinking", False) for call in model.calls] == [False, False, False, True]
+
+
+@pytest.mark.parametrize(
+    "follow_through,switch_scenario",
+    [(False, False), (True, False), (True, True)],
+)
+def test_evidence_gap_reads_are_carried_to_draft_within_same_model_budget(
+    follow_through, switch_scenario
+):
+    item = patch()
+    locator = evidence(
+        "from render import render",
+        source_type="file",
+        version=HEAD,
+        path="caller.py",
+    )
+    caller = evidence(
+        "def render(example):\n    return format_block(example)\n",
+        source_type="file",
+        version=HEAD,
+        path="render.py",
+    )
+    alternate = evidence(
+        "def render_inline(example):\n    return format_inline(example)\n",
+        source_type="file",
+        version=HEAD,
+        path="inline.py",
+    )
+    gap = {
+        "trigger": "回放文档示例",
+        "base_result": "围栏闭合",
+        "head_result": "围栏未闭合",
+        "missing_evidence": "render.py 调用 format_block 的位置",
+    }
+
+    def read(item, **kwargs):
+        return tool_call(
+            "read_evidence", {"repo_id": "registered", "evidence_id": item["id"], **kwargs}
+        )
+
+    investigation = [read(item)] if follow_through else [read(item), read(item, start_line=2)]
+    final_read = alternate if switch_scenario else caller
+    verification = [read(locator), read(final_read)] if follow_through else [read(caller)]
+    model = ScriptedModel(
+        [*investigation, final(gap), *verification, final({"findings": [finding(item)]})]
+    )
+    model.provider = "aliyun"
+    gateway = ToolGateway("registered", [item, locator, caller, alternate], context(item).metadata)
+    runner = AnalysisRunner(
+        model,
+        gateway,
+        "pr_review",
+        "Review the fixed PR",
+        flags(
+            budget=dict(public_pr_eval_budget(), max_model_calls=6),
+            pr_verify_evidence_gap=True,
+            pr_gap_follow_through=follow_through,
+            pr_gap_switch_scenario=switch_scenario,
+        ),
+    )
+
+    assert runner.run()["report"]["findings"]
+    phases = [call["phase"] for call in runner.trace["calls"]]
+    assert phases == [
+        *(["analysis"] * len(investigation)),
+        "evidence_gap",
+        *(["evidence_gap_read"] * len(verification)),
+        "draft",
+    ]
+    assert [bool(c["tools"]) for c in model.calls] == [
+        phase in {"analysis", "evidence_gap_read"} for phase in phases
+    ]
+    assert [c.get("thinking", False) for c in model.calls] == [
+        phase in {"evidence_gap", "draft"} for phase in phases
+    ]
+    draft = json.loads(runner.trace["calls"][-1]["request"][1]["content"])
+    assert draft["evidence_gap"] == gap
+    packets = {packet["evidence_id"]: packet for packet in draft["evidence"]}
+    expected_line = (
+        "    return format_inline(example)"
+        if switch_scenario
+        else "    return format_block(example)"
+    )
+    assert packets[final_read["id"]]["lines"][-1]["text"] == expected_line
+    if follow_through:
+        follow_up = runner.trace["calls"][-2]["original_request"]
+        assert any(
+            "from render import render" in (message.get("content") or "") for message in follow_up
+        )
+        assert "完整分支" in follow_up[-1]["content"]
+        if switch_scenario:
+            assert "切换到另一个受改动影响的旧用法" in follow_up[-1]["content"]
+        else:
+            assert "保留原触发条件" in follow_up[-1]["content"]
+        assert locator["id"] in packets
+    else:
+        assert list(packets)[0] == caller["id"]
+
+
+def test_invalid_gap_plan_uses_remaining_investigation_and_draft_requests():
+    item = patch()
+    model = ScriptedModel(
+        [
+            tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]}),
+            final({"trigger": "方案未填写完整"}),
+            tool_call(
+                "read_evidence",
+                {"repo_id": "registered", "evidence_id": item["id"], "start_line": 2},
+            ),
+            tool_call(
+                "read_evidence",
+                {"repo_id": "registered", "evidence_id": item["id"], "start_line": 3},
+            ),
+            final({"findings": [finding(item)]}),
+        ]
+    )
+    runner = AnalysisRunner(
+        model,
+        ToolGateway("registered", [item], context(item).metadata),
+        "pr_review",
+        "Review the fixed PR",
+        flags(
+            budget=dict(public_pr_eval_budget(), max_model_calls=6),
+            pr_verify_evidence_gap=True,
+            pr_gap_follow_through=True,
+        ),
+    )
+
+    assert runner.run()["report"]["findings"]
+    assert [call["phase"] for call in runner.trace["calls"]] == [
+        "analysis",
+        "evidence_gap",
+        "analysis",
+        "analysis",
+        "draft",
+    ]
 
 
 @pytest.mark.parametrize(

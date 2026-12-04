@@ -275,8 +275,40 @@ export function AnalysisReport({ run }: { run: Run }) {
             </section>
           )}
           {value.failure_stage && (
-            <p className="failure-stage">失败阶段：{value.failure_stage}</p>
+            <section className="report-section">
+              <p className="failure-stage">失败阶段：{value.failure_stage}</p>
+              {run.task_type === "ci_debug" &&
+                !value.answer &&
+                value.answer_evidence?.map((citation, i) => (
+                  <CitationView
+                    key={i}
+                    citation={citation}
+                    evidence={evidence.data?.items.find(
+                      (item) => item.id === citation.evidence_id,
+                    )}
+                    repoId={run.repo_id}
+                    runId={run.id}
+                  />
+                ))}
+            </section>
           )}
+          {run.task_type === "pr_review" &&
+            "merge_recommendation" in value &&
+            value.merge_recommendation && (
+              <section className="report-section">
+                <h3>合入建议</h3>
+                <p>
+                  {
+                    {
+                      hold: "建议暂缓",
+                      merge: "已审范围内可合入",
+                      insufficient: "证据不足",
+                    }[value.merge_recommendation.decision]
+                  }
+                </p>
+                <p>{value.merge_recommendation.reason}</p>
+              </section>
+            )}
           {value.findings.length === 0 && (
             <p className="empty-panel">
               {run.task_type === "knowledge_qa"

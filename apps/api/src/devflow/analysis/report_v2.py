@@ -1,9 +1,11 @@
 # 文件用途：区分事实、推测和建议；只按工具记录确认读取范围，不把引用有效当成结论正确。
+import json
 from copy import deepcopy
 from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from devflow.analysis.reports import (
     AnalysisReport,
@@ -14,6 +16,7 @@ from devflow.analysis.reports import (
 )
 from devflow.analysis.tool_gateway import original_lines
 from devflow.core.security import redact
+from devflow.repositories.import_fixtures import json_digest
 
 
 class DirectEvidence(ReportContract):
@@ -56,10 +59,78 @@ class BoundaryClaim(ReportContract):
     evidence_id: UUID
 
 
+class MergeRecommendation(ReportContract):
+    decision: Literal["hold", "merge", "insufficient"]
+    reason: str = Field(min_length=1, max_length=1000)
+    blocking_cause: str | None = Field(default=None, max_length=300)
+
+    @model_validator(mode="after")
+    def requires_blocker(self):
+        if (self.decision == "hold") != bool(self.blocking_cause and self.blocking_cause.strip()):
+            raise ValueError("建议暂缓须给出对应阻塞发现的 root_cause")
+        return self
+
+
 class ReportDraftV2(AnalysisReport):
     report_version: Literal["2"]
     findings: list[FindingV2] = Field(max_length=20)
     boundary_claims: list[BoundaryClaim] = Field(max_length=40)
+    merge_recommendation: MergeRecommendation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class CIDirectReference(ReportContract):
+    citation: Citation
+    observation: str = Field(min_length=1, max_length=2000)
+    # 接受历史格式，展示原文只由服务端读取。
+    quote: SkipJsonSchema[str | None] = Field(default=None, exclude=True)
+
+
+class CIFindingDraft(FindingV2):
+    direct_evidence: list[CIDirectReference] = Field(min_length=1, max_length=200)
+    evidence: list[Citation] = Field(default_factory=list, max_length=200)
+
+
+class CIReportDraft(ReportDraftV2):
+    findings: list[CIFindingDraft] = Field(max_length=20)
+    merge_recommendation: SkipJsonSchema[MergeRecommendation | None] = Field(
+        default=None, exclude=True
+    )
+
+
+def materialize_ci_report(draft: CIReportDraft, gateway):
+    validate_citations(draft, gateway, "ci_debug")
+    stage_evidence = [
+        c
+        for c in draft.answer_evidence
+        if ci_location_source(gateway.evidence[str(c.evidence_id)], gateway)
+    ]
+    if draft.answer_evidence and not stage_evidence:
+        raise ValueError("失败阶段需要固定运行的日志或已读 GitHub Actions 元数据")
+    findings = []
+    for item in draft.findings:
+        citations = [ref.citation for ref in item.direct_evidence]
+        validate_citations(
+            draft.model_copy(update={"answer_evidence": citations}), gateway, "ci_debug"
+        )
+        evidence = _unique([*item.evidence, *citations])
+        direct = []
+        for ref in item.direct_evidence:
+            c = ref.citation
+            source = gateway.evidence[str(c.evidence_id)]
+            quote = evidence_excerpt(source, c)[:2000]
+            if not quote.strip():
+                raise ValueError("直接引用须包含可展示的原始证据")
+            direct.append(DirectEvidence(citation=c, observation=ref.observation, quote=quote))
+        findings.append(
+            FindingV2.model_validate(
+                {**item.model_dump(), "evidence": evidence, "direct_evidence": direct}
+            )
+        )
+    return ReportDraftV2.model_validate(
+        {**draft.model_dump(), "answer_evidence": stage_evidence, "findings": findings}
+    )
 
 
 class ReadState(ReportContract):
@@ -194,8 +265,76 @@ def current_evidence(item, gateway, task_type):
     return False
 
 
+def evidence_excerpt(item, citation):
+    lines = original_lines(item["content"])
+    return redact("\n".join(lines[citation.start_line - 1 : citation.end_line]))
+
+
+def ci_run_metadata(item, input_version):
+    if input_version.get("data_source") != "github" or item["source_type"] != "document":
+        return None
+    candidates = [
+        r
+        for r in input_version.get("resources", [])
+        if r.get("kind") == "ci_run"
+        and r.get("content_sha256") == item["version"]
+        and item["path"] == f"github/ci_run-{r['external_id']}.json"
+    ]
+    if not candidates:
+        return None
+    try:
+        payload = json.loads(item["content"].lstrip("\ufeff"))
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("kind") != "ci_run":
+        return None
+    if any(
+        all(payload.get(key) == r.get(key) for key in ("external_id", "head_sha", "run_attempt"))
+        and item["version"] == json_digest(payload)
+        for r in candidates
+    ):
+        return payload
+    return None
+
+
+def ci_location_source(item, gateway):
+    return (item["source_type"] == "log" and current_evidence(item, gateway, "ci_debug")) or (
+        ci_run_metadata(item, gateway.metadata.get("input_version", {})) is not None
+    )
+
+
+def reconciled_merge_recommendation(advice, findings):
+    if advice is None:
+        return None
+    if advice.decision == "hold" and not any(
+        f.nature == "fact"
+        and f.basis == "current"
+        and f.severity in {"medium", "high", "critical"}
+        and f.root_cause.strip().casefold() == advice.blocking_cause.strip().casefold()
+        for f in findings
+    ):
+        return MergeRecommendation(
+            decision="insufficient",
+            reason="原阻塞发现尚未由终稿证实，请核对触发条件与当前代码后再决定是否合入。",
+        )
+    if advice.decision == "merge" and any(
+        f.nature == "fact" and f.basis == "current" and f.severity in {"high", "critical"}
+        for f in findings
+    ):
+        return MergeRecommendation(
+            decision="insufficient",
+            reason="终稿含已确认的高严重度发现，请先核对该发现是否阻塞合入。",
+        )
+    return advice
+
+
 def validate_report_v2(report, gateway, task_type):
     validate_citations(report, gateway, task_type)
+    if task_type == "ci_debug" and any(
+        not ci_location_source(gateway.evidence[str(c.evidence_id)], gateway)
+        for c in report.answer_evidence
+    ):
+        raise ValueError("失败阶段只能引用固定运行的日志或已读 GitHub Actions 元数据")
     facts = evidence_facts(gateway)
     reads = {str(r.evidence_id): r for r in facts.reads}
     for finding in report.findings:
@@ -215,12 +354,7 @@ def validate_report_v2(report, gateway, task_type):
             ):
                 raise ValueError("直接证据必须同时出现在该项引用列表中")
             item = gateway.evidence[str(direct.citation.evidence_id)]
-            text = "\n".join(
-                original_lines(item["content"])[
-                    direct.citation.start_line - 1 : direct.citation.end_line
-                ]
-            )
-            if direct.quote.replace("\r\n", "\n") not in redact(text):
+            if direct.quote.replace("\r\n", "\n") not in evidence_excerpt(item, direct.citation):
                 raise ValueError("直接证据中的原文必须确实出现在所引行中")
         if finding.basis == "current":
             allowed_sources = {
@@ -312,7 +446,16 @@ def finalize_report(report, gateway, task_type):
             0, "代码证据 MCP 服务不可用，跨文件检查受限；报告仅使用已保存且实际读取的材料。"
         )
     return ReportV2(
-        **{**report.model_dump(), "findings": merged, "scope": _unique(scope)[:30]},
+        **{
+            **report.model_dump(),
+            "findings": merged,
+            "scope": _unique(scope)[:30],
+            "merge_recommendation": (
+                reconciled_merge_recommendation(report.merge_recommendation, merged)
+                if task_type == "pr_review"
+                else None
+            ),
+        },
         evidence_facts=evidence_facts(gateway),
         citation_check="passed",
         semantic_support=SemanticReview(),

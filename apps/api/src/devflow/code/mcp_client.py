@@ -103,10 +103,14 @@ def domain_cause(error):
 
 
 class CodeMCPClient:
-    def __init__(self, worker, run_id, token, *, deadline=None, parameters=None):
+    def __init__(
+        self, worker, run_id, token, *, deadline=None, parameters=None, max_reconnects=2
+    ):
         self.worker, self.run_id, self.token = worker, run_id, token
         self.deadline = deadline or time.monotonic() + 600
         self.parameters = parameters or launch_parameters(worker, run_id, token)
+        self.max_reconnects = max_reconnects
+        self._reconnects = 0
         self.info = {
             "backend": BACKEND,
             "contract_version": CONTRACT_VERSION,
@@ -271,6 +275,26 @@ class CodeMCPClient:
             self.close()
             raise
 
+    def _reset_for_reconnect(self):
+        self._stopping = True
+        if self._owner_future is not None and not self._owner_future.done():
+            self._owner_future.cancel()
+        if self._portal_context is not None:
+            try:
+                self._portal_context.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._portal_context = None
+        self._portal = None
+        self._owner_future = None
+        self._send = None
+        self._ready = threading.Event()
+        self._failure = None
+        self._stopping = False
+        self.info.pop("error_code", None)
+        self.info.pop("error_message", None)
+        self.info["status"] = "not_connected"
+
     def call(self, name, arguments):
         try:
             if name not in MAPPING:
@@ -279,6 +303,13 @@ class CodeMCPClient:
         except ValidationError as error:
             raise DomainError(422, "invalid_tool_arguments", "MCP 工具参数不符合 schema") from error
         self.guard()
+        if (
+            self._failure
+            and self._failure.code in {"mcp_timeout", "mcp_start_timeout"}
+            and self._reconnects < self.max_reconnects
+        ):
+            self._reconnects += 1
+            self._reset_for_reconnect()
         self.start()
         if self._failure:
             raise self._failure

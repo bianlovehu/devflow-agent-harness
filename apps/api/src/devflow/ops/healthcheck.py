@@ -2,7 +2,9 @@
 import argparse
 import json
 import os
+import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -15,11 +17,27 @@ def worker_heartbeat():
     filename = os.environ.get("DEVFLOW_WORKER_HEARTBEAT")
     if filename:
         target = Path(filename)
-        temporary = target.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps({"pid": os.getpid(), "at": time.time()}), encoding="utf-8", newline="\r\n"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(
+            f"{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         )
-        temporary.replace(target)
+        payload = json.dumps({"pid": os.getpid(), "at": time.time()})
+        try:
+            temporary.write_text(payload, encoding="utf-8", newline="\r\n")
+            for attempt in range(3):
+                try:
+                    temporary.replace(target)
+                    return
+                except PermissionError:
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        finally:
+            if temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
 
 
 def check_worker(filename, *, maximum_age=15):

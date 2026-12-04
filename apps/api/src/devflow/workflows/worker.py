@@ -16,6 +16,7 @@ from devflow.analysis.fake_model import FixtureModel
 from devflow.analysis.model_gateway import DeepSeekModel
 from devflow.analysis.pr_report import ACCEPTED_DRAFT, PR_PIPELINE
 from devflow.analysis.report_review import digest
+from devflow.analysis.report_v2 import ci_run_metadata
 from devflow.analysis.tool_gateway import ToolGateway
 from devflow.budget.runtime_policy import MAX_MODEL_SECONDS, MAX_TIMEOUT_SECONDS
 from devflow.core.config import get_settings, validate_service_configuration
@@ -198,7 +199,6 @@ class Worker:
             run, now = self._owned(session, run_id, token, check_stop=False)
             run.heartbeat_at = now
             run.lease_expires_at = now + timedelta(seconds=self.settings.worker_lease_seconds)
-        worker_heartbeat()
 
     def guard(self, run_id, token):
         with Session(self.engine) as session, session.begin():
@@ -635,6 +635,11 @@ class Worker:
             emit=emit,
             knowledge_search=knowledge_search,
             precollected_code_only=precollected_code_only,
+            code_timeout_seconds=(
+                self.settings.mcp_startup_timeout_seconds
+                + self.settings.mcp_tool_timeout_seconds
+                + 2
+            ),
             code_access=lambda name, args: operation(
                 self, run_id, token, name, args, mcp_client=code_client
             ),
@@ -773,18 +778,36 @@ class Worker:
         )
         self._finish(run_id, token, "succeeded", result=result)
 
+    def _pulse(self, run_id, token, pulse_stop):
+        interval = min(2, self.settings.worker_lease_seconds / 3)
+        lease_deadline = time.monotonic() + self.settings.worker_lease_seconds
+        backoff = 0.25
+        while not pulse_stop.wait(interval):
+            try:
+                self.heartbeat(run_id, token)
+                lease_deadline = time.monotonic() + self.settings.worker_lease_seconds
+                backoff = 0.25
+            except LeaseLost:
+                # 确认失去租约所有权后立即停止续租。
+                return
+            except Exception as error:
+                logger.warning(
+                    "Heartbeat transient error for run %s: %s", run_id, type(error).__name__
+                )
+                if time.monotonic() >= lease_deadline:
+                    return
+                if pulse_stop.wait(backoff):
+                    return
+                backoff = min(backoff * 2, 2.0)
+                continue
+            try:
+                worker_heartbeat()
+            except OSError as error:
+                logger.warning("Worker heartbeat file error: %s", type(error).__name__)
+
     def execute(self, run_id, token):
         pulse_stop = threading.Event()
-
-        def pulse():
-            while not pulse_stop.wait(min(2, self.settings.worker_lease_seconds / 3)):
-                try:
-                    self.heartbeat(run_id, token)
-                except Exception:
-                    # 续租失败时不假定仍有所有权；后续 guard 与最终提交都会再校验。
-                    return
-
-        thread = threading.Thread(target=pulse, daemon=True)
+        thread = threading.Thread(target=self._pulse, args=(run_id, token, pulse_stop), daemon=True)
         thread.start()
         try:
             with Session(self.engine) as session:
@@ -849,11 +872,25 @@ class Worker:
                 if not evidence and run.task_type != "knowledge_qa":
                     raise DomainError(409, "evidence_unavailable", "任务尚无可引用证据")
                 log_count = 0
+                has_ci_metadata = False
                 for item in evidence:
                     self.guard(run_id, token)
                     artifact = session.get(ArtifactRecord, item.artifact_id)
-                    self.store.read_text(artifact.storage_key, artifact.sha256)
+                    content = self.store.read_text(artifact.storage_key, artifact.sha256)
                     log_count += item.source_type == "log"
+                    if run.task_type == "ci_debug" and not has_ci_metadata:
+                        has_ci_metadata = (
+                            ci_run_metadata(
+                                {
+                                    "source_type": item.source_type,
+                                    "path": item.path,
+                                    "version": item.version,
+                                    "content": content,
+                                },
+                                run.input_version,
+                            )
+                            is not None
+                        )
                 count = len(evidence)
                 run = session.get(RunRecord, run_id)
                 resource = next(iter(run.input_version["resources"]), {})
@@ -869,7 +906,7 @@ class Worker:
 
                 if not run.configuration.get("precollected_code_only", False):
                     prepare_run(self, run_id, token)
-                if missing_logs:
+                if missing_logs and not has_ci_metadata:
                     self._finish(
                         run_id,
                         token,

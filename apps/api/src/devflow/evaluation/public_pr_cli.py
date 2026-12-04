@@ -120,7 +120,17 @@ def run(args, cases, settings):
     thinking_before_draft = getattr(args, "thinking_before_draft_comparison", False)
     compare_behavior = getattr(args, "compare_behavior_before_draft", False)
     paginate_file_reads = getattr(args, "paginate_file_reads_comparison", False)
-    draft_thinking_in_both_arms = thinking_before_draft or compare_behavior or paginate_file_reads
+    verify_evidence_gap = getattr(args, "verify_evidence_gap_comparison", False)
+    gap_follow_through = getattr(args, "evidence_gap_follow_through_comparison", False)
+    adaptive_gap = getattr(args, "adaptive_gap_follow_through_comparison", False)
+    draft_thinking_in_both_arms = (
+        thinking_before_draft
+        or compare_behavior
+        or paginate_file_reads
+        or verify_evidence_gap
+        or gap_follow_through
+        or adaptive_gap
+    )
     thinking_comparison = getattr(args, "thinking_comparison", False) or draft_thinking_in_both_arms
     if not offline and (
         settings.model_provider == "fake" or not model_configuration(settings)["pricing_snapshot"]
@@ -208,6 +218,9 @@ def run(args, cases, settings):
             **({"thinking_before_draft_candidate": True} if thinking_before_draft else {}),
             **({"compare_behavior_before_draft": True} if compare_behavior else {}),
             **({"paginate_file_reads_comparison": True} if paginate_file_reads else {}),
+            **({"verify_evidence_gap_comparison": True} if verify_evidence_gap else {}),
+            **({"evidence_gap_follow_through_comparison": True} if gap_follow_through else {}),
+            **({"adaptive_gap_follow_through_comparison": True} if adaptive_gap else {}),
             **({"supplements_sha256": digest(selections)} if curated else {}),
             **(
                 {"draft_evidence_check": True}
@@ -360,6 +373,7 @@ def run_trials(
         extended = case_id == "httpx-3757" and arm == "precollected"
         scope = profile.get("evidence_mode", arm)
         thinking = profile.get("thinking_comparison")
+        adaptive_gap = profile.get("adaptive_gap_follow_through_comparison", False)
         investigate = thinking is not None or (
             arm == "candidate" and profile.get("investigate_existing_usage", False)
         )
@@ -421,6 +435,18 @@ def run_trials(
                                 ),
                                 "paginate_file_reads": arm == "candidate"
                                 and profile.get("paginate_file_reads_comparison", False),
+                                "verify_evidence_gap": adaptive_gap
+                                or profile.get("evidence_gap_follow_through_comparison", False)
+                                or (
+                                    arm == "candidate"
+                                    and profile.get("verify_evidence_gap_comparison", False)
+                                ),
+                                "gap_follow_through": adaptive_gap
+                                or (
+                                    arm == "candidate"
+                                    and profile.get("evidence_gap_follow_through_comparison", False)
+                                ),
+                                "gap_switch_scenario": arm == "candidate" and adaptive_gap,
                                 "compare_behavior_before_draft": arm == "candidate"
                                 and profile.get("compare_behavior_before_draft", False),
                             }
@@ -566,6 +592,21 @@ def main():
         action="store_true",
         help="Split a slightly oversized file-read request into two legal pages in the candidate.",
     )
+    parser.add_argument(
+        "--verify-evidence-gap-comparison",
+        action="store_true",
+        help="在同一预算内比较出稿前的计划和定向补证",
+    )
+    parser.add_argument(
+        "--evidence-gap-follow-through-comparison",
+        action="store_true",
+        help="两组均使用定向补证，在相同请求预算内比较一次与两次补查",
+    )
+    parser.add_argument(
+        "--adaptive-gap-follow-through-comparison",
+        action="store_true",
+        help="两组均补查两次，候选组可按首次结果决定继续查证或切换旧用法",
+    )
     args = parser.parse_args()
     phase_comparisons = sum(
         (
@@ -573,6 +614,9 @@ def main():
             args.thinking_before_draft_comparison,
             args.compare_behavior_before_draft,
             args.paginate_file_reads_comparison,
+            args.verify_evidence_gap_comparison,
+            args.evidence_gap_follow_through_comparison,
+            args.adaptive_gap_follow_through_comparison,
         )
     )
     if phase_comparisons and (

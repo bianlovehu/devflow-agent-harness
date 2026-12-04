@@ -127,6 +127,19 @@ def report_markdown(report: AnalysisReport, result: dict, run_id: str) -> str:
         lines += ["", "旧版报告：结论分类、成立前提、严重程度依据与复核状态均未记录，显示为未知。"]
     if report.failure_stage:
         lines += ["", "失败阶段：" + markdown_text(report.failure_stage)]
+        if report.task_type == "ci_debug" and not report.answer:
+            for citation in report.answer_evidence:
+                lines += [
+                    f"- 证据 {citation.evidence_id} · L{citation.start_line}–L{citation.end_line}"
+                ]
+    recommendation = getattr(report, "merge_recommendation", None)
+    if report.task_type == "pr_review" and recommendation:
+        action = {
+            "hold": "建议暂缓",
+            "merge": "已审范围内可合入",
+            "insufficient": "证据不足",
+        }[recommendation.decision]
+        lines += ["", "## 合入建议", "", action, "", markdown_text(recommendation.reason)]
     if report.answer:
         lines += ["", "## 回答", markdown_text(report.answer)]
         for citation in report.answer_evidence:

@@ -216,6 +216,7 @@ class ToolGateway:
         knowledge_search=None,
         code_access=None,
         precollected_code_only=False,
+        code_timeout_seconds=None,
     ):
         self.repo_id = repo_id
         self.evidence = {item["id"]: item for item in evidence}
@@ -228,6 +229,9 @@ class ToolGateway:
         self.knowledge_search = knowledge_search
         self.code_access = None if precollected_code_only else code_access
         self.precollected_code_only = precollected_code_only
+        self.code_timeout_seconds = (
+            code_timeout_seconds if code_timeout_seconds is not None else 27.0
+        )
 
     def model_tools(self):
         return definitions(precollected_code_only=self.precollected_code_only)
@@ -434,7 +438,15 @@ class ToolGateway:
                     413, "tool_result_too_large", "结果超过限制，请缩小 limit 分页读取"
                 )
             self.guard()
-            if time.monotonic() - started > (60 if name == "search_knowledge" else 5):
+            tool_limit = (
+                60
+                if name == "search_knowledge"
+                else self.code_timeout_seconds
+                if self.code_access is not None
+                and name in {"list_code_tree", "search_code", "read_file"}
+                else 5
+            )
+            if time.monotonic() - started > tool_limit:
                 raise DomainError(504, "tool_timeout", "本地证据读取超时")
             self.cache[key] = result
             self._mark_observed(result)

@@ -8,6 +8,7 @@ from devflow.analysis.behavior_evidence import focus_evidence
 from devflow.analysis.report_v2 import (
     DirectEvidence,
     FindingV2,
+    MergeRecommendation,
     ReportDraftV2,
     current_evidence,
 )
@@ -81,6 +82,13 @@ class PrHandoffCheck(PrBehaviorCheck):
     verdict: Literal["regression", "intended_change", "unchanged", "insufficient_evidence"]
 
 
+class PrEvidenceGap(ReportContract):
+    trigger: str = Field(min_length=1, max_length=400)
+    base_result: str = Field(min_length=1, max_length=400)
+    head_result: str = Field(min_length=1, max_length=400)
+    missing_evidence: str = Field(min_length=1, max_length=400)
+
+
 class PrBehaviorHandoff(PrBehaviorScan):
     checks: list[PrHandoffCheck] = Field(max_length=4)
 
@@ -102,9 +110,16 @@ class PrFinding(ReportContract):
     unconfirmed_conditions: list[str] = Field(default_factory=list, max_length=30)
 
 
+class PrMergeAdvice(ReportContract):
+    decision: Literal["hold", "merge", "insufficient"]
+    reason: str = Field(min_length=1, max_length=1000)
+    blocking_finding: int | None = Field(default=None, ge=0, lt=20)
+
+
 class PrDraft(ReportContract):
     findings: list[PrFinding] = Field(max_length=20)
     unconfirmed: list[str] = Field(default_factory=list, max_length=20)
+    merge_recommendation: PrMergeAdvice | None = None
 
 
 class PrRevision(ReportContract):
@@ -134,6 +149,16 @@ def summarize_pr(findings, gaps):
 
 def pr_schema():
     return PrDraft.model_json_schema()
+
+
+PR_MERGE_INSTRUCTIONS = (
+    "终稿用 merge_recommendation 给出明确、限定在已审范围内的合入建议。"
+    "hold 用于有当前代码支持且足以暂缓的回归，"
+    "blocking_finding 填对应已确认 finding 从 0 开始的下标。"
+    "merge 用于已检查关键路径、行为符合设计且无阻塞风险，reason 说明支撑判断的具体行为。"
+    "insufficient 用于缺少会改变合入决定的关键证据，reason 写明要补查什么。"
+    "一般性的补测建议和未覆盖的边缘场景无需阻塞合入。"
+)
 
 
 def numbered_draft_messages(messages, payload, *, evidence_budget=None, preserve_compact=True):
@@ -482,7 +507,7 @@ def _has_changed_text(gateway):
 
 
 def build_pr_draft(value, gateway, *, strict_items=False):
-    if set(value) - {"findings", "unconfirmed"}:
+    if set(value) - PrDraft.model_fields.keys():
         raise ValueError("PR 草稿包含不支持的顶层字段")
     raw = value.get("findings")
     if not isinstance(raw, list) or len(raw) > 20:
@@ -491,7 +516,9 @@ def build_pr_draft(value, gateway, *, strict_items=False):
     if not _has_changed_text(gateway):
         raise ValueError("尚未读取可审阅的固定代码正文")
     findings, gaps = [], []
-    for item in raw:
+    advice = envelope.merge_recommendation
+    blocking_cause = None
+    for index, item in enumerate(raw):
         finding, gap = _finding(item, gateway)
         if gap:
             if strict_items:
@@ -499,7 +526,21 @@ def build_pr_draft(value, gateway, *, strict_items=False):
             gaps.append(gap)
         else:
             findings.append(finding)
+            if advice and advice.decision == "hold" and advice.blocking_finding == index:
+                blocking_cause = finding.root_cause
     gaps = list(dict.fromkeys([*gaps, *envelope.unconfirmed]))[:20]
+    recommendation = None
+    if advice:
+        recommendation = (
+            MergeRecommendation(
+                decision="insufficient",
+                reason="建议暂缓仍需对应一条有当前证据支撑的阻塞发现。",
+            )
+            if advice.decision == "hold" and not blocking_cause
+            else MergeRecommendation(
+                decision=advice.decision, reason=advice.reason, blocking_cause=blocking_cause
+            )
+        )
     return ReportDraftV2(
         task_type="pr_review",
         report_version="2",
@@ -510,4 +551,5 @@ def build_pr_draft(value, gateway, *, strict_items=False):
         findings=findings,
         unconfirmed=gaps,
         boundary_claims=[],
+        merge_recommendation=recommendation,
     )

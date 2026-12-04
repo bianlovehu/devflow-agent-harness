@@ -6,12 +6,20 @@ from types import SimpleNamespace
 import pytest
 from devflow.analysis.agent import AnalysisRunner, model_configuration
 from devflow.analysis.model_gateway import ModelReply, ScriptedModel, tool_call
-from devflow.analysis.report_v2 import ReportDraftV2, evidence_facts, finalize_report, parse_report
+from devflow.analysis.report_v2 import (
+    CIReportDraft,
+    ReportDraftV2,
+    evidence_facts,
+    finalize_report,
+    materialize_ci_report,
+    parse_report,
+)
 from devflow.analysis.reports import AnalysisReport, report_markdown, require_report
 from devflow.analysis.tool_gateway import ToolGateway
 from devflow.core.config import Settings
 from devflow.evaluation.eval_runner import execute_case
 from devflow.evaluation.evaluation import grade, load_dataset
+from devflow.repositories.import_fixtures import json_digest
 from test_agent import answer, evidence
 
 
@@ -61,6 +69,87 @@ def setup(*, content="return list(tasks)\n", source_type="file", knowledge=False
 
 def finish(value, tools):
     return finalize_report(ReportDraftV2.model_validate(value), tools, value["task_type"])
+
+
+def test_ci_citations_render_original_lines_and_retain_read_requirement():
+    content = "2026-12-04T01:00:00Z \x1b[31merror: not found\x1b[0m\nexit 1"
+    item, tools, value = setup(content=content, source_type="log")
+    value.update(
+        task_type="ci_debug",
+        failure_stage="install",
+        merge_recommendation={"decision": "merge", "reason": "不适用于 CI"},
+    )
+    file = evidence("expected workflow steps")
+    tools.evidence[file["id"]] = file
+    tools.observed[file["id"]] = [(1, 1)]
+    value["answer_evidence"] = [
+        {"evidence_id": file["id"], "start_line": 1, "end_line": 1},
+        {"evidence_id": item["id"], "start_line": 1, "end_line": 1},
+    ]
+    finding = value["findings"][0]
+    ref = finding["direct_evidence"][0]
+    ref["citation"] = {**ref["citation"], "end_line": 2}
+    ref["quote"] = "error: found exit 0"
+    finding.pop("evidence")
+    draft = CIReportDraft.model_validate(value)
+    report = finalize_report(materialize_ci_report(draft, tools), tools, "ci_debug")
+    assert report.merge_recommendation is None
+    assert [str(c.evidence_id) for c in report.answer_evidence] == [item["id"]]
+    assert report.findings[0].direct_evidence[0].quote == content
+    assert report.findings[0].evidence == [draft.findings[0].direct_evidence[0].citation]
+    tools.observed[item["id"]] = [(1, 1)]
+    with pytest.raises(ValueError, match="未被工具实际读取"):
+        materialize_ci_report(draft, tools)
+
+
+def test_ci_run_metadata_supports_location_without_promoting_it_to_cause():
+    payload = {
+        "kind": "ci_run",
+        "external_id": "7",
+        "head_sha": "a" * 40,
+        "run_attempt": 2,
+        "coverage": [{"name": "checks", "steps": [{"name": "Lint", "conclusion": "failure"}]}],
+    }
+    content = json.dumps(payload)
+    item = evidence(
+        content, source_type="document", path="github/ci_run-7.json", version=json_digest(payload)
+    )
+    version = {
+        "data_source": "github",
+        "resources": [dict(payload, content_sha256=item["version"])],
+    }
+    tools = ToolGateway("registered", [item], {"input_version": version})
+    tools.execute("read_evidence", json.dumps({"repo_id": "registered", "evidence_id": item["id"]}))
+    _, _, value = setup()
+    cite = {"evidence_id": item["id"], "start_line": 1, "end_line": 1}
+    value.update(task_type="ci_debug", failure_stage="checks / Lint", answer_evidence=[cite])
+    finding = value["findings"].pop()
+    rendered = report_markdown(finish(value, tools), {}, "test")
+    assert str(item["id"]) in rendered
+    finding.update(claim_type="run_result", evidence=[cite])
+    finding["direct_evidence"][0].update(citation=cite, quote="failure")
+    value["findings"] = [finding]
+    with pytest.raises(ValueError, match="没有当前版本的对应直接证据"):
+        finish(value, tools)
+    value["findings"] = []
+    version["resources"][0]["run_attempt"] = 3
+    with pytest.raises(ValueError, match="失败阶段只能引用固定运行"):
+        finish(value, tools)
+
+
+def test_pr_hold_is_rechecked_against_the_retained_findings():
+    _, tools, value = setup()
+    value["findings"][0]["severity"] = "medium"
+    value["merge_recommendation"] = {
+        "decision": "hold",
+        "reason": "筛选回归影响实际调用",
+        "blocking_cause": value["findings"][0]["root_cause"],
+    }
+    report = finish(value, tools)
+    assert report.merge_recommendation.decision == "hold"
+    assert "建议暂缓" in report_markdown(report, {}, "test")
+    value["findings"][0]["nature"] = "hypothesis"
+    assert finish(value, tools).merge_recommendation.decision == "insufficient"
 
 
 def test_common_cause_merges_consequences_but_advice_is_not_an_extra_defect():

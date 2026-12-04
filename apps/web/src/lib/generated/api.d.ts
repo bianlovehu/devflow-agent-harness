@@ -2156,6 +2156,18 @@ export interface components {
       /** Version */
       version?: string | null;
     };
+    /** MergeRecommendation */
+    MergeRecommendation: {
+      /** Blocking Cause */
+      blocking_cause?: string | null;
+      /**
+       * Decision
+       * @enum {string}
+       */
+      decision: "hold" | "merge" | "insufficient";
+      /** Reason */
+      reason: string;
+    };
     /** MessageCreate */
     MessageCreate: {
       /** Content */
@@ -2425,6 +2437,8 @@ export interface components {
       failure_stage?: string | null;
       /** Findings */
       findings: components["schemas"]["FindingResultV2"][];
+      merge_recommendation?:
+        components["schemas"]["MergeRecommendation"] | null;
       /**
        * Report Version
        * @constant

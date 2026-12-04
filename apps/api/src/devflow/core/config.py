@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     memory_recall_strategy: Literal["none", "recent", "semantic"] = "recent"
     analysis_executor: Literal["simulation", "agent"] = "agent"
     pr_report_pipeline: Literal["legacy", "verified-pr-v1"] = "verified-pr-v1"
+    ci_report_pipeline: Literal["legacy", "verified-ci-v1"] = "verified-ci-v1"
     pr_review_thinking: bool = True
     pr_review_behavior_scan: bool = False
     pr_review_recover_missed_findings: bool = False

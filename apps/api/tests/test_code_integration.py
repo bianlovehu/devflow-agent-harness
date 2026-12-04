@@ -480,19 +480,47 @@ def test_controlled_model_follows_search_read_cite_chain(context, task_type, tar
                 "start_line": fragment["start_line"],
                 "end_line": fragment["end_line"],
             }
-            report = {
-                "report_version": "2",
-                "task_type": task_type,
-                "summary": "已补查固定提交中的相关测试或配置，未推断未确认的调用关系。",
-                "findings": [],
-                "answer_evidence": [citation],
-                "failure_stage": "未知" if task_type == "ci_debug" else None,
-                "verification_steps": ["按引用核对当前配置与测试。"],
-                "suggestions": [],
-                "unconfirmed": [],
-                "scope": ["仅覆盖实际读取的固定材料。"],
-                "boundary_claims": [],
-            }
+            if task_type == "ci_debug":
+                report = {
+                    "summary": "已补查固定提交中的相关配置，待结合运行日志进一步核实。",
+                    "failure_stage": "未知",
+                    "location_evidence": [],
+                    "findings": [
+                        {
+                            "title": "待确认：配置引用 DATABASE_URL 需核对运行环境",
+                            "severity": "medium",
+                            "nature": "hypothesis",
+                            "explanation": "已读取固定提交中的配置引用，尚需结合失败日志确认。",
+                            "root_cause": "DATABASE_URL 配置与运行环境待核对",
+                            "direct_evidence": [
+                                {"citation": citation, "observation": "已读取固定提交配置行。"}
+                            ],
+                            "prerequisites": ["运行环境未提供匹配配置"],
+                            "unconfirmed_conditions": ["尚未读取失败日志正文"],
+                            "severity_reason": "可能影响依赖配置初始化。",
+                            "consequences": ["CI 初始化阶段失败"],
+                            "suggestion": "核对 DATABASE_URL 配置后重跑原 CI 检查。",
+                        }
+                    ],
+                    "verification_steps": ["按引用核对当前配置并重跑原 CI 检查。"],
+                    "suggestions": [],
+                    "unconfirmed": [],
+                    "scope": ["仅覆盖实际读取的固定材料。"],
+                }
+            else:
+                report = {
+                    "report_version": "2",
+                    "task_type": task_type,
+                    "summary": "已补查固定提交中的相关测试或配置，未推断未确认的调用关系。",
+                    "findings": [],
+                    "answer_evidence": [citation],
+                    "failure_stage": None,
+                    "verification_steps": ["按引用核对当前配置与测试。"],
+                    "suggestions": [],
+                    "unconfirmed": [],
+                    "scope": ["仅覆盖实际读取的固定材料。"],
+                    "boundary_claims": [],
+                }
             return ModelReply(
                 {"role": "assistant", "content": json.dumps(report, ensure_ascii=False)}
             )
@@ -511,7 +539,11 @@ def test_controlled_model_follows_search_read_cite_chain(context, task_type, tar
         CrossFileModel(), gateway, task_type, "核对未修改调用方或测试", config
     ).run()
     assert result["model_calls"] == 3 and result["tool_calls"] == 2
-    assert result["report"]["answer_evidence"]
+    assert (
+        result["report"]["findings"]
+        if task_type == "ci_debug"
+        else result["report"]["answer_evidence"]
+    )
     assert result["report"]["evidence_facts"]["reads"]
     with Session(context.engine) as session:
         assert session.get(RunRecord, run_id).input_version["resources"] == original_resources

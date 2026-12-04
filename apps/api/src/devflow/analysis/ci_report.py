@@ -258,8 +258,10 @@ def _normalize_finding(raw, gateway):
             if item["source_type"] == "file" and current_evidence(item, gateway, "ci_debug"):
                 if ref.citation not in valid_chain:
                     valid_chain.append(ref.citation)
-    reachability = "system" if valid_chain and raw.get("reachability") == "system" else (
-        "unknown" if nature == "hypothesis" or has_reference_only else "local"
+    reachability = (
+        "system"
+        if valid_chain and raw.get("reachability") == "system"
+        else ("unknown" if nature == "hypothesis" or has_reference_only else "local")
     )
 
     evidence = _unique([*[d.citation for d in direct], *extra_citations])
@@ -331,13 +333,11 @@ def build_ci_draft(value, gateway, *, strict_items=False, allow_empty_findings=F
             if location_evidence:
                 break
 
-    unconfirmed = _unique(
-        [*degraded, *_clean_text_list(value.get("unconfirmed"), limit=20)]
-    )[:20]
+    unconfirmed = _unique([*degraded, *_clean_text_list(value.get("unconfirmed"), limit=20)])[:20]
     if loc_errors and not location_evidence:
-        unconfirmed = _unique(
-            [*unconfirmed, "部分失败位置引用无效：" + "；".join(loc_errors[:2])]
-        )[:20]
+        unconfirmed = _unique([*unconfirmed, "部分失败位置引用无效：" + "；".join(loc_errors[:2])])[
+            :20
+        ]
 
     # 区分证据不足与空壳报告：
     # 1) 没有任何已读有效证据 -> 拒绝并触发修正；
@@ -349,9 +349,7 @@ def build_ci_draft(value, gateway, *, strict_items=False, allow_empty_findings=F
         and not findings
         and not (allow_empty_findings and location_evidence and unconfirmed)
     ):
-        raise ValueError(
-            "提交的根因发现均未通过核验：" + "；".join(degraded[:3])
-        )
+        raise ValueError("提交的根因发现均未通过核验：" + "；".join(degraded[:3]))
     if not findings and not unconfirmed:
         raise ValueError("未确认根因时必须在 unconfirmed 说明证据缺口与下一步检查")
 

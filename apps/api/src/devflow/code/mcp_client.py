@@ -103,9 +103,7 @@ def domain_cause(error):
 
 
 class CodeMCPClient:
-    def __init__(
-        self, worker, run_id, token, *, deadline=None, parameters=None, max_reconnects=2
-    ):
+    def __init__(self, worker, run_id, token, *, deadline=None, parameters=None, max_reconnects=2):
         self.worker, self.run_id, self.token = worker, run_id, token
         self.deadline = deadline or time.monotonic() + 600
         self.parameters = parameters or launch_parameters(worker, run_id, token)

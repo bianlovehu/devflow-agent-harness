@@ -37,6 +37,13 @@ class FixtureModel:
             )
         if request.get("report_version") == "2":
             report.update(report_version="2", boundary_claims=[])
+            if report["task_type"] == "ci_debug" and not report["findings"]:
+                first_log = next((f for f in fragments if f.get("source_type") == "log"), None)
+                if first_log:
+                    line = first_log["start_line"]
+                    report["location_evidence"] = [
+                        {"evidence_id": first_log["id"], "start_line": line, "end_line": line}
+                    ]
             for finding in report["findings"]:
                 direct = []
                 for citation in finding["evidence"]:

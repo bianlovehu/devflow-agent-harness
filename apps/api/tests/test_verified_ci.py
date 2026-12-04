@@ -317,9 +317,7 @@ def test_bounded_report_review_uses_verified_ci_revision_pipeline():
                 {
                     "target": target,
                     "action": "downgrade" if target == "verification_steps" else "keep",
-                    "category": "unsupported_advice"
-                    if target == "verification_steps"
-                    else "none",
+                    "category": "unsupported_advice" if target == "verification_steps" else "none",
                     "reason": "补充具体的复验预期信号。"
                     if target == "verification_steps"
                     else "已读原文支持保留本段。",

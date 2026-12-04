@@ -5,7 +5,6 @@ from typing import Literal
 from uuid import UUID
 
 from pydantic import Field, model_validator
-from pydantic.json_schema import SkipJsonSchema
 
 from devflow.analysis.reports import (
     AnalysisReport,
@@ -77,59 +76,6 @@ class ReportDraftV2(AnalysisReport):
     boundary_claims: list[BoundaryClaim] = Field(max_length=40)
     merge_recommendation: MergeRecommendation | None = Field(
         default=None, exclude_if=lambda value: value is None
-    )
-
-
-class CIDirectReference(ReportContract):
-    citation: Citation
-    observation: str = Field(min_length=1, max_length=2000)
-    # 接受历史格式，展示原文只由服务端读取。
-    quote: SkipJsonSchema[str | None] = Field(default=None, exclude=True)
-
-
-class CIFindingDraft(FindingV2):
-    direct_evidence: list[CIDirectReference] = Field(min_length=1, max_length=200)
-    evidence: list[Citation] = Field(default_factory=list, max_length=200)
-
-
-class CIReportDraft(ReportDraftV2):
-    findings: list[CIFindingDraft] = Field(max_length=20)
-    merge_recommendation: SkipJsonSchema[MergeRecommendation | None] = Field(
-        default=None, exclude=True
-    )
-
-
-def materialize_ci_report(draft: CIReportDraft, gateway):
-    validate_citations(draft, gateway, "ci_debug")
-    stage_evidence = [
-        c
-        for c in draft.answer_evidence
-        if ci_location_source(gateway.evidence[str(c.evidence_id)], gateway)
-    ]
-    if draft.answer_evidence and not stage_evidence:
-        raise ValueError("失败阶段需要固定运行的日志或已读 GitHub Actions 元数据")
-    findings = []
-    for item in draft.findings:
-        citations = [ref.citation for ref in item.direct_evidence]
-        validate_citations(
-            draft.model_copy(update={"answer_evidence": citations}), gateway, "ci_debug"
-        )
-        evidence = _unique([*item.evidence, *citations])
-        direct = []
-        for ref in item.direct_evidence:
-            c = ref.citation
-            source = gateway.evidence[str(c.evidence_id)]
-            quote = evidence_excerpt(source, c)[:2000]
-            if not quote.strip():
-                raise ValueError("直接引用须包含可展示的原始证据")
-            direct.append(DirectEvidence(citation=c, observation=ref.observation, quote=quote))
-        findings.append(
-            FindingV2.model_validate(
-                {**item.model_dump(), "evidence": evidence, "direct_evidence": direct}
-            )
-        )
-    return ReportDraftV2.model_validate(
-        {**draft.model_dump(), "answer_evidence": stage_evidence, "findings": findings}
     )
 
 

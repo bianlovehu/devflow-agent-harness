@@ -40,11 +40,9 @@ from devflow.analysis.pr_report import (
 )
 from devflow.analysis.report_review import BoundedReportReview, review_configuration
 from devflow.analysis.report_v2 import (
-    CIReportDraft,
     ReportDraftV2,
     evidence_facts,
     finalize_report,
-    materialize_ci_report,
     parse_report,
 )
 from devflow.analysis.reports import AnalysisReport, validate_citations
@@ -161,7 +159,7 @@ def model_configuration(settings):
         "prompt_version": PROMPT_VERSION,
         "system_prompt": SYSTEM_PROMPT,
         "report_version": "2",
-        "ci_report_pipeline": settings.ci_report_pipeline,
+        "ci_report_pipeline": CI_PIPELINE,
         "pr_review_thinking": settings.pr_review_thinking,
         "pr_investigate_existing_usage": True,
         "report_review": review_configuration(
@@ -216,11 +214,7 @@ class AnalysisRunner:
         self.verified_pr = (
             task_type == "pr_review" and configuration.get("pr_report_pipeline") == PR_PIPELINE
         )
-        self.verified_ci = (
-            task_type == "ci_debug"
-            and configuration.get("report_version") == "2"
-            and configuration.get("ci_report_pipeline", CI_PIPELINE) == CI_PIPELINE
-        )
+        self.verified_ci = task_type == "ci_debug" and configuration.get("report_version") == "2"
         self.pr_behavior_scan = self.verified_pr and configuration.get("pr_behavior_scan", False)
         self.pr_draft_evidence_check = self.verified_pr and configuration.get(
             "pr_draft_evidence_check", False
@@ -625,17 +619,11 @@ class AnalysisRunner:
                 )
             else:
                 schema = (
-                    CIReportDraft
-                    if ci_report and self.configuration.get("ci_report_pipeline") != "legacy"
-                    else (
-                        ReportDraftV2
-                        if self.configuration.get("report_version") == "2"
-                        else AnalysisReport
-                    )
+                    ReportDraftV2
+                    if self.configuration.get("report_version") == "2"
+                    else AnalysisReport
                 )
                 report = schema.model_validate_json(content)
-                if isinstance(report, CIReportDraft):
-                    report = materialize_ci_report(report, self.gateway)
             validate_citations(report, self.gateway, self.task_type)
             if self.tool_calls == 0:
                 raise ValueError("模型尚未读取任何工具")
@@ -1316,13 +1304,6 @@ class AnalysisRunner:
         if self.verified_ci:
             schema = ci_schema()
             system_prompt += "\n" + CI_PIPELINE_INSTRUCTIONS
-        elif (
-            self.task_type == "ci_debug"
-            and self.configuration.get("report_version") == "2"
-            and self.configuration.get("ci_report_pipeline") != "legacy"
-        ):
-            schema = CIReportDraft.model_json_schema()
-            system_prompt += CI_REPORT_INSTRUCTIONS
         messages = [
             {
                 "role": "system",

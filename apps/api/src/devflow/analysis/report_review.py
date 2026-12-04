@@ -20,13 +20,11 @@ from devflow.analysis.pr_report import (
     summarize_pr,
 )
 from devflow.analysis.report_v2 import (
-    CIReportDraft,
     FindingV2,
     ReportDraftV2,
     ReportV2,
     evidence_facts,
     finalize_report,
-    materialize_ci_report,
     parse_report,
     validate_report_v2,
 )
@@ -194,10 +192,6 @@ class PrReviewDraft(ReviewDraft):
 class RevisionDraft(ReportContract):
     report: ReportDraftV2
     finding_origins: list[int] = Field(max_length=20)
-
-
-class CIRevisionDraft(RevisionDraft):
-    report: CIReportDraft
 
 
 class ReportReviewRecord(ReportContract):
@@ -692,8 +686,6 @@ class BoundedReportReview:
                         if self.runner.verified_pr
                         else CiRevision
                         if self.runner.verified_ci
-                        else CIRevisionDraft
-                        if original.task_type == "ci_debug"
                         else RevisionDraft,
                     )
                     content = reply.message.get("content") or ""
@@ -730,12 +722,6 @@ class BoundedReportReview:
                         revision = RevisionDraft(
                             report=ci_draft,
                             finding_origins=value["finding_origins"],
-                        )
-                    elif original.task_type == "ci_debug":
-                        parsed = CIRevisionDraft.model_validate_json(content)
-                        revision = RevisionDraft(
-                            report=materialize_ci_report(parsed.report, self.gateway),
-                            finding_origins=parsed.finding_origins,
                         )
                     else:
                         revision = RevisionDraft.model_validate_json(content)

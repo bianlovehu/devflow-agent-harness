@@ -5,13 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 from devflow.analysis.agent import AnalysisRunner, model_configuration
+from devflow.analysis.ci_report import build_ci_draft
 from devflow.analysis.model_gateway import ModelReply, ScriptedModel, tool_call
 from devflow.analysis.report_v2 import (
-    CIReportDraft,
     ReportDraftV2,
     evidence_facts,
     finalize_report,
-    materialize_ci_report,
     parse_report,
 )
 from devflow.analysis.reports import AnalysisReport, report_markdown, require_report
@@ -91,15 +90,15 @@ def test_ci_citations_render_original_lines_and_retain_read_requirement():
     ref["citation"] = {**ref["citation"], "end_line": 2}
     ref["quote"] = "error: found exit 0"
     finding.pop("evidence")
-    draft = CIReportDraft.model_validate(value)
-    report = finalize_report(materialize_ci_report(draft, tools), tools, "ci_debug")
+    draft, _ = build_ci_draft(value, tools)
+    report = finalize_report(draft, tools, "ci_debug")
     assert report.merge_recommendation is None
     assert [str(c.evidence_id) for c in report.answer_evidence] == [item["id"]]
     assert report.findings[0].direct_evidence[0].quote == content
     assert report.findings[0].evidence == [draft.findings[0].direct_evidence[0].citation]
     tools.observed[item["id"]] = [(1, 1)]
-    with pytest.raises(ValueError, match="未被工具实际读取"):
-        materialize_ci_report(draft, tools)
+    with pytest.raises(ValueError, match="提交的根因发现均未通过核验"):
+        build_ci_draft(value, tools)
 
 
 def test_ci_run_metadata_supports_location_without_promoting_it_to_cause():

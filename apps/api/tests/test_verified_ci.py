@@ -231,68 +231,35 @@ def test_fenced_json_and_follow_up_claim_normalization():
     assert follow_up.severity == "info"
 
 
-def test_runner_verified_ci_repairs_invalid_draft_and_legacy_mode_still_works():
+def test_runner_verified_ci_repairs_invalid_draft():
     meta = ci_meta()
     log = ci_log()
-    quote_text = "Please add (#5778) to CHANGES.md\nProcess completed with exit code 1."
-    for pipeline in (CI_PIPELINE, "legacy"):
-        gw = ToolGateway("registered", [meta, log], ci_metadata())
-        read_meta = tool_call(
-            "read_evidence", {"repo_id": "registered", "evidence_id": meta["id"], "limit": 50}
-        )
-        read_log = tool_call(
-            "read_evidence", {"repo_id": "registered", "evidence_id": log["id"], "limit": 50}
-        )
-        if pipeline == CI_PIPELINE:
-            valid_draft = {
-                "summary": "changelog 检查因缺少 (#5778) 失败。",
-                "failure_stage": "changelog / Grep CHANGES.md for PR number",
-                "location_evidence": [cite(meta, 1, 4)],
-                "findings": [ci_finding(log)],
-                "verification_steps": ["重跑 changelog workflow。"],
-            }
-        else:
-            valid_draft = {
-                "task_type": "ci_debug",
-                "report_version": "2",
-                "summary": "changelog 检查因缺少 (#5778) 失败。",
-                "failure_stage": "changelog / Grep CHANGES.md for PR number",
-                "answer_evidence": [cite(meta, 1, 4)],
-                "findings": [
-                    {
-                        **ci_finding(log),
-                        "basis": "current",
-                        "claim_type": "run_result",
-                        "direct_evidence": [
-                            {
-                                "citation": cite(log, 2, 3),
-                                "quote": quote_text,
-                                "observation": "日志显示缺少 (#5778) 并退出码为 1。",
-                            }
-                        ],
-                        "reachability": "local",
-                        "call_chain": [],
-                        "evidence": [cite(log, 2, 3)],
-                    }
-                ],
-                "verification_steps": ["重跑 changelog workflow。"],
-                "suggestions": ["在 CHANGES.md 补充 (#5778) 条目。"],
-                "unconfirmed": [],
-                "scope": ["已读取运行元数据与 changelog job 日志。"],
-                "boundary_claims": [],
-            }
-        replies = [read_meta, read_log, final({"bad": True}), final(valid_draft)]
-        runner = AnalysisRunner(
-            ScriptedModel(replies),
-            gw,
-            "ci_debug",
-            "排查 CI 失败原因",
-            {**config(), "report_version": "2", "ci_report_pipeline": pipeline},
-            checkpointer=InMemorySaver(),
-        )
-        result = runner.run()
-        assert result["report"]["task_type"] == "ci_debug"
-        assert len(result["report"]["findings"]) == 1
+    gw = ToolGateway("registered", [meta, log], ci_metadata())
+    read_meta = tool_call(
+        "read_evidence", {"repo_id": "registered", "evidence_id": meta["id"], "limit": 50}
+    )
+    read_log = tool_call(
+        "read_evidence", {"repo_id": "registered", "evidence_id": log["id"], "limit": 50}
+    )
+    valid_draft = {
+        "summary": "changelog 检查因缺少 (#5778) 失败。",
+        "failure_stage": "changelog / Grep CHANGES.md for PR number",
+        "location_evidence": [cite(meta, 1, 4)],
+        "findings": [ci_finding(log)],
+        "verification_steps": ["重跑 changelog workflow。"],
+    }
+    replies = [read_meta, read_log, final({"bad": True}), final(valid_draft)]
+    runner = AnalysisRunner(
+        ScriptedModel(replies),
+        gw,
+        "ci_debug",
+        "排查 CI 失败原因",
+        {**config(), "report_version": "2"},
+        checkpointer=InMemorySaver(),
+    )
+    result = runner.run()
+    assert result["report"]["task_type"] == "ci_debug"
+    assert len(result["report"]["findings"]) == 1
 
 
 def test_bounded_report_review_uses_verified_ci_revision_pipeline():

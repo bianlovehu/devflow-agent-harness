@@ -2,7 +2,7 @@
 import json
 from typing import Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from devflow.analysis.behavior_evidence import focus_evidence
 from devflow.analysis.report_v2 import (
@@ -115,11 +115,21 @@ class PrMergeAdvice(ReportContract):
     reason: str = Field(min_length=1, max_length=1000)
     blocking_finding: int | None = Field(default=None, ge=0, lt=20)
 
+    @model_validator(mode="after")
+    def validate_blocker(self):
+        if self.decision == "hold" and self.blocking_finding is None:
+            raise ValueError(
+                "建议暂缓（hold）必须指定 blocking_finding（从 0 开始的 findings 下标）"
+            )
+        if self.decision != "hold":
+            self.blocking_finding = None
+        return self
+
 
 class PrDraft(ReportContract):
     findings: list[PrFinding] = Field(max_length=20)
     unconfirmed: list[str] = Field(default_factory=list, max_length=20)
-    merge_recommendation: PrMergeAdvice | None = None
+    merge_recommendation: PrMergeAdvice
 
 
 class PrRevision(ReportContract):
@@ -152,11 +162,11 @@ def pr_schema():
 
 
 PR_MERGE_INSTRUCTIONS = (
-    "终稿用 merge_recommendation 给出明确、限定在已审范围内的合入建议。"
+    "终稿必须用 merge_recommendation 给出明确、限定在已审范围内的合入建议（不可省略）。"
     "hold 用于有当前代码支持且足以暂缓的回归，"
-    "blocking_finding 填对应已确认 finding 从 0 开始的下标。"
+    "blocking_finding 必填对应已确认 finding 从 0 开始的下标。"
     "merge 用于已检查关键路径、行为符合设计且无阻塞风险，reason 说明支撑判断的具体行为。"
-    "insufficient 用于缺少会改变合入决定的关键证据，reason 写明要补查什么。"
+    "insufficient 用于决定合入所需的关键调用方或上下文仍未读到，reason 写明缺哪段证据及补查方法。"
     "一般性的补测建议和未覆盖的边缘场景无需阻塞合入。"
 )
 
@@ -526,7 +536,13 @@ def build_pr_draft(value, gateway, *, strict_items=False):
             gaps.append(gap)
         else:
             findings.append(finding)
-            if advice and advice.decision == "hold" and advice.blocking_finding == index:
+            if (
+                advice
+                and advice.decision == "hold"
+                and advice.blocking_finding == index
+                and finding.nature != "suggestion"
+                and finding.severity != "info"
+            ):
                 blocking_cause = finding.root_cause
     gaps = list(dict.fromkeys([*gaps, *envelope.unconfirmed]))[:20]
     recommendation = None

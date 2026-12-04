@@ -30,7 +30,14 @@ class FixtureModel:
                 {
                     "role": "assistant",
                     "content": json.dumps(
-                        {"findings": candidates, "unconfirmed": report["unconfirmed"]},
+                        {
+                            "findings": candidates,
+                            "unconfirmed": report["unconfirmed"],
+                            "merge_recommendation": {
+                                "decision": "insufficient",
+                                "reason": "离线演示假模型未进行真实合入判断。",
+                            },
+                        },
                         ensure_ascii=False,
                     ),
                 }
@@ -140,7 +147,14 @@ class FixtureModel:
                 {
                     "role": "assistant",
                     "content": json.dumps(
-                        {"findings": [], "unconfirmed": ["离线模拟仅演示报告流程。"]},
+                        {
+                            "findings": [],
+                            "unconfirmed": ["离线模拟仅演示报告流程。"],
+                            "merge_recommendation": {
+                                "decision": "insufficient",
+                                "reason": "离线模拟仅演示报告流程。",
+                            },
+                        },
                         ensure_ascii=False,
                     ),
                 }

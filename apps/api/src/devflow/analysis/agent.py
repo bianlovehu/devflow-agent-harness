@@ -660,7 +660,12 @@ class AnalysisRunner:
 
     def _pr_system_prompt(self, *, scan=False, handoff=False, investigation=False):
         scan_schema = PrBehaviorHandoff if handoff else PrBehaviorScan
-        if self.gateway.precollected_code_only:
+        if not investigation:
+            access = (
+                "调查阶段已结束，当前已关闭工具调用。"
+                "只基于已提供的 evidence 输出符合 JSON schema 的完整报告，禁止调用工具。"
+            )
+        elif self.gateway.precollected_code_only:
             access = "只能读取目录中已经采集的 diff、改动文件和同提交 CI 材料。"
         else:
             access = "必要时用 search_code 定位固定提交里的未改动调用方，用 read_file 精读。"
@@ -1036,10 +1041,10 @@ class AnalysisRunner:
                     }
                 return self._finish_behavior_scan("invalid")
             draft_timeout = (
-                self.pr_draft_evidence_check
-                and phase == "draft"
+                phase == "draft"
                 and isinstance(error, ModelError)
                 and error.code == "model_timeout"
+                and self.remaining_time() > 15
             )
             if (
                 isinstance(error, ModelError)

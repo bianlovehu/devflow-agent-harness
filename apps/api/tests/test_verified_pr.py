@@ -21,6 +21,9 @@ BASE = "a" * 40
 HEAD = "b" * 40
 
 
+DEFAULT_ADVICE = {"decision": "merge", "reason": "已审范围内无阻塞风险。"}
+
+
 def patch():
     return evidence(
         "@@ -19,2 +19 @@\n-\x60\x60\x60\n A useful pattern here...\n",
@@ -85,6 +88,7 @@ def test_keep_httpx_3774_finding_drop_malformed_support_and_demote_unread_claim(
                     finding(item, supporting_evidence=[citation(item, 9), {"bad": True}]),
                     finding(item, title="未经核实的运输层错误", key_evidence=[citation(item, 9)]),
                 ],
+                "merge_recommendation": DEFAULT_ADVICE,
             },
             gateway,
         ),
@@ -104,7 +108,10 @@ def test_missing_call_chain_keeps_local_impact_only():
         "read_evidence", json.dumps({"repo_id": "registered", "evidence_id": item["id"]})
     )
     report = build_pr_draft(
-        {"findings": [finding(item, severity="high", system_impact="影响整条运行链路。")]},
+        {
+            "findings": [finding(item, severity="high", system_impact="影响整条运行链路。")],
+            "merge_recommendation": DEFAULT_ADVICE,
+        },
         gateway,
     )
     issue = report.findings[0]
@@ -148,7 +155,12 @@ def test_token_or_loop_cutover_reserves_structured_draft_and_repair(repeat):
         if repeat
         else [ModelReply(read.message, Usage(prompt_tokens=1455000, total_tokens=1455000))]
     )
-    replies.extend([final({"invalid": True}), final({"findings": [finding(item)]})])
+    replies.extend(
+        [
+            final({"invalid": True}),
+            final({"findings": [finding(item)], "merge_recommendation": DEFAULT_ADVICE}),
+        ]
+    )
     model = ScriptedModel(replies)
     journal = {}
     runner = AnalysisRunner(
@@ -173,7 +185,9 @@ def test_existing_usage_experiment_only_changes_exploration_prompt():
     read = tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]})
 
     def run(investigate):
-        model = ScriptedModel([read, read, read, final({"findings": []})])
+        model = ScriptedModel(
+            [read, read, read, final({"findings": [], "merge_recommendation": DEFAULT_ADVICE})]
+        )
         AnalysisRunner(
             model,
             context(item),
@@ -212,7 +226,7 @@ def test_numbered_pr_draft_preserves_canonical_evidence_on_timeout_retry():
             read,
             read,
             ModelError("model_timeout", "超时"),
-            final({"findings": [issue, invalid]}),
+            final({"findings": [issue, invalid], "merge_recommendation": DEFAULT_ADVICE}),
         ]
     )
     model.provider = "aliyun"
@@ -247,7 +261,7 @@ def test_numbered_pr_draft_preserves_canonical_evidence_on_timeout_retry():
 @pytest.mark.parametrize("profile", ["default", "override", "disabled"])
 def test_pr_review_enables_thinking_only_for_independent_draft(phase, profile):
     item = patch()
-    model = ScriptedModel([final({"findings": []})])
+    model = ScriptedModel([final({"findings": [], "merge_recommendation": DEFAULT_ADVICE})])
     model.provider = "aliyun"
     options = {
         "default": {},
@@ -267,7 +281,9 @@ def test_pr_review_enables_thinking_only_for_independent_draft(phase, profile):
 def test_last_analysis_thinking_keeps_the_draft_settings_in_both_arms(enabled):
     item = patch()
     read = tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]})
-    model = ScriptedModel([read, read, final({"findings": [finding(item)]})])
+    model = ScriptedModel(
+        [read, read, final({"findings": [finding(item)], "merge_recommendation": DEFAULT_ADVICE})]
+    )
     model.provider = "aliyun"
     budget = dict(public_pr_eval_budget(), max_model_calls=4)
     runner = AnalysisRunner(
@@ -295,7 +311,7 @@ def test_behavior_comparison_prompt_is_added_once_with_tools_available(enabled):
             )
             for line in (1, 2, 3)
         ]
-        + [final({"findings": [finding(item)]})]
+        + [final({"findings": [finding(item)], "merge_recommendation": DEFAULT_ADVICE})]
     )
     model.provider = "aliyun"
     budget = dict(public_pr_eval_budget(), max_model_calls=5)
@@ -363,7 +379,12 @@ def test_evidence_gap_reads_are_carried_to_draft_within_same_model_budget(
     final_read = alternate if switch_scenario else caller
     verification = [read(locator), read(final_read)] if follow_through else [read(caller)]
     model = ScriptedModel(
-        [*investigation, final(gap), *verification, final({"findings": [finding(item)]})]
+        [
+            *investigation,
+            final(gap),
+            *verification,
+            final({"findings": [finding(item)], "merge_recommendation": DEFAULT_ADVICE}),
+        ]
     )
     model.provider = "aliyun"
     gateway = ToolGateway("registered", [item, locator, caller, alternate], context(item).metadata)
@@ -432,7 +453,7 @@ def test_invalid_gap_plan_uses_remaining_investigation_and_draft_requests():
                 "read_evidence",
                 {"repo_id": "registered", "evidence_id": item["id"], "start_line": 3},
             ),
-            final({"findings": [finding(item)]}),
+            final({"findings": [finding(item)], "merge_recommendation": DEFAULT_ADVICE}),
         ]
     )
     runner = AnalysisRunner(
@@ -529,7 +550,13 @@ def test_optional_review_failure_leaves_accepted_report(scan_enabled):
         [
             tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]}),
             *([final({"checks": []})] if scan_enabled else []),
-            final({"findings": [finding(item)], "unconfirmed": ["依赖环境未验证。"]}),
+            final(
+                {
+                    "findings": [finding(item)],
+                    "unconfirmed": ["依赖环境未验证。"],
+                    "merge_recommendation": DEFAULT_ADVICE,
+                }
+            ),
             final({"malformed_review": True}),
         ]
     )
@@ -591,7 +618,7 @@ def test_review_can_add_a_missed_finding_with_current_changed_evidence(mode):
             }
         ],
     }
-    empty = {"findings": []}
+    empty = {"findings": [], "merge_recommendation": DEFAULT_ADVICE}
     candidate = finding(
         item,
         key_evidence=[changed, citation(head, 3)],
@@ -679,7 +706,13 @@ def test_failed_revision_preserves_draft_and_records_phase():
     model = ScriptedModel(
         [
             tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]}),
-            final({"findings": [finding(item)], "unconfirmed": ["调用环境未验证。"]}),
+            final(
+                {
+                    "findings": [finding(item)],
+                    "unconfirmed": ["调用环境未验证。"],
+                    "merge_recommendation": DEFAULT_ADVICE,
+                }
+            ),
             final({"decisions": decision_list, "reads": []}),
             final({"invalid_revision": True}),
         ]
@@ -766,7 +799,7 @@ def test_behavior_scan_hands_off_to_a_separate_draft_and_preserves_fallback(mode
         replies = [first_read, prose, handoff if mode == "handoff" else final({"bad": "scan"})]
     else:
         replies = [first_read, snapshot]
-    replies.append(final({"findings": [finding(item)]}))
+    replies.append(final({"findings": [finding(item)], "merge_recommendation": DEFAULT_ADVICE}))
     model = ScriptedModel(replies)
     journal = {}
     runner = AnalysisRunner(
@@ -842,7 +875,7 @@ def test_behavior_handoff_rejects_citations_omitted_from_its_request(monkeypatch
                     ]
                 }
             ),
-            final({"findings": [finding(item)]}),
+            final({"findings": [finding(item)], "merge_recommendation": DEFAULT_ADVICE}),
         ]
     )
     runner = AnalysisRunner(
@@ -913,7 +946,9 @@ def test_behavior_handoff_reuses_saved_reply_near_call_limit():
     assert "report:behavior-scan" not in journal
 
     resumed = AnalysisRunner(
-        ScriptedModel([final({"findings": [finding(item)]})]),
+        ScriptedModel(
+            [final({"findings": [finding(item)], "merge_recommendation": DEFAULT_ADVICE})]
+        ),
         context(item),
         "pr_review",
         "固定 PR",
@@ -944,3 +979,116 @@ def test_scoped_file_windows_keep_full_precollected_file_access():
     result = gateway.execute("read_file", json.dumps(args))
     assert result["ok"] and result["data"]["end_line"] == 3
     assert not gateway.execute("read_file", json.dumps({**args, "start_line": 1}))["ok"]
+
+
+def test_pr_draft_requires_merge_recommendation_and_hold_blocker():
+    from pydantic import ValidationError
+
+    item = patch()
+    gateway = context(item)
+    gateway.execute(
+        "read_evidence", json.dumps({"repo_id": "registered", "evidence_id": item["id"]})
+    )
+    with pytest.raises(ValidationError):
+        build_pr_draft({"findings": [finding(item)]}, gateway)
+    with pytest.raises(ValidationError):
+        build_pr_draft(
+            {
+                "findings": [finding(item)],
+                "merge_recommendation": {"decision": "hold", "reason": "缺少阻塞下标"},
+            },
+            gateway,
+        )
+
+
+def test_review_downgrades_hold_to_insufficient_when_blocker_downgraded():
+    from devflow.analysis.report_review import BoundedReportReview, review_configuration, targets
+
+    item = patch()
+    gateway = context(item)
+    gateway.execute(
+        "read_evidence", json.dumps({"repo_id": "registered", "evidence_id": item["id"]})
+    )
+    initial_draft = build_pr_draft(
+        {
+            "findings": [finding(item, severity="high")],
+            "merge_recommendation": {
+                "decision": "hold",
+                "reason": "确认新增回归",
+                "blocking_finding": 0,
+            },
+        },
+        gateway,
+    )
+    initial_report = finalize_report(initial_draft, gateway, "pr_review")
+    assert initial_report.merge_recommendation.decision == "hold"
+
+    review_reply = final(
+        {
+            "decisions": [
+                {
+                    "target": target,
+                    "action": "downgrade" if target == "finding:0" else "keep",
+                    "category": "missing_context" if target == "finding:0" else "none",
+                    "reason": "缺少关键调用方确认" if target == "finding:0" else "保留",
+                    "evidence": [citation(item)],
+                    "metadata_evidence": [],
+                }
+                for target in targets(initial_report)
+            ],
+            "reads": [],
+        }
+    )
+    revision_reply = final(
+        {
+            "report": {
+                "findings": [finding(item, severity="high")],
+                "merge_recommendation": {
+                    "decision": "hold",
+                    "reason": "确认新增回归",
+                    "blocking_finding": 0,
+                },
+            },
+            "finding_origins": [0],
+        }
+    )
+    runner = AnalysisRunner(
+        ScriptedModel([review_reply, revision_reply]),
+        gateway,
+        "pr_review",
+        "固定 PR",
+        flags(report_review=review_configuration()),
+        checkpointer=InMemorySaver(),
+    )
+    runner.report = initial_report
+    BoundedReportReview(runner).run()
+    assert runner.report.findings[0].nature == "hypothesis"
+    assert runner.report.merge_recommendation.decision == "insufficient"
+
+
+def test_pr_draft_closeout_closes_tools_and_falls_back_on_draft_timeout():
+    item = patch()
+    gateway = context(item)
+    read = tool_call("read_evidence", {"repo_id": "registered", "evidence_id": item["id"]})
+    model = ScriptedModel(
+        [
+            read,
+            ModelError("model_timeout", "思考首稿超时"),
+            final({"findings": [finding(item)], "merge_recommendation": DEFAULT_ADVICE}),
+        ]
+    )
+    runner = AnalysisRunner(
+        model,
+        gateway,
+        "pr_review",
+        "固定 PR",
+        flags(pr_draft_evidence_check=False),
+        checkpointer=InMemorySaver(),
+    )
+    # 触发进入 closing -> draft -> timeout -> repair
+    runner.budget["max_model_calls"] = 3
+    result = runner.run()
+    assert result["report"]["merge_recommendation"]["decision"] == "merge"
+    assert model.calls[1]["tools"] == []
+    assert "调查阶段已结束，当前已关闭工具调用" in model.calls[1]["messages"][0]["content"]
+    assert not model.calls[2].get("thinking")

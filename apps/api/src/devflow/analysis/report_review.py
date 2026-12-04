@@ -21,6 +21,7 @@ from devflow.analysis.pr_report import (
 )
 from devflow.analysis.report_v2 import (
     FindingV2,
+    MergeRecommendation,
     ReportDraftV2,
     ReportV2,
     evidence_facts,
@@ -491,6 +492,50 @@ class BoundedReportReview:
                 kept.append(finding)
                 known.add(cause)
         draft.findings = kept
+        if self.runner.verified_pr:
+            if revision is not None and revision.report.merge_recommendation is not None:
+                draft.merge_recommendation = deepcopy(revision.report.merge_recommendation)
+            current_advice = draft.merge_recommendation
+            confirmed_blockers = [f for f in kept if f.nature == "fact" and f.severity != "info"]
+            if current_advice and current_advice.decision == "hold":
+                matched = next(
+                    (
+                        f
+                        for f in kept
+                        if f.root_cause == current_advice.blocking_cause
+                        and f.nature == "fact"
+                        and f.severity != "info"
+                    ),
+                    None,
+                )
+                if matched is None:
+                    if confirmed_blockers:
+                        fallback = confirmed_blockers[0]
+                        draft.merge_recommendation = current_advice.model_copy(
+                            update={"blocking_cause": fallback.root_cause}
+                        )
+                    else:
+                        draft.merge_recommendation = MergeRecommendation(
+                            decision="insufficient",
+                            reason="原阻塞发现经复核已移除或降级为待确认，需补齐关键证据后再决定合入。",
+                        )
+            elif recovered:
+                recovered_blocker = next(
+                    (
+                        f
+                        for f in recovered
+                        if f.nature == "fact" and f.severity in {"critical", "high", "medium"}
+                    ),
+                    None,
+                )
+                if recovered_blocker is not None and (
+                    current_advice is None or current_advice.decision == "merge"
+                ):
+                    draft.merge_recommendation = MergeRecommendation(
+                        decision="hold",
+                        reason=f"复核补查确认新增阻塞风险：{recovered_blocker.title}",
+                        blocking_cause=recovered_blocker.root_cause,
+                    )
         if revision is None:
             if changed_finding:
                 draft.summary = (

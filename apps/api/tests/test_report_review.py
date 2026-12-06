@@ -424,3 +424,38 @@ def test_mcp_failure_during_review_keeps_original_report():
     assert result["report"]["findings"]
     assert any("mcp_disconnected" in text for text in result["report"]["unconfirmed"])
     assert len(model.calls) == 3
+
+
+def test_review_decision_defaults_and_non_finding_unread_citation_sanitization():
+    item, tools, value = setup(content="line1\nline2\nline3\nline4\n")
+    tools.observed[item["id"]] = [(1, 2)]
+    original = finalize_report(ReportDraftV2.model_validate(value), tools, "pr_review")
+    runner = AnalysisRunner(ScriptedModel([]), tools, "pr_review", "审查", config())
+    reviewer = BoundedReportReview(runner)
+
+    payload = review(value)
+    # 省略未使用的 metadata_evidence / evidence 与顶层 reads，仍应通过 schema 校验。
+    payload.pop("reads")
+    for decision in payload["decisions"]:
+        if decision["target"] == "scope":
+            decision.pop("metadata_evidence")
+            decision["evidence"] = [{"evidence_id": item["id"], "start_line": 1, "end_line": 4}]
+        elif decision["target"] == "finding:0":
+            decision.pop("metadata_evidence")
+            decision["evidence"] = [{"evidence_id": item["id"], "start_line": 1, "end_line": 2}]
+        elif decision["target"] == "summary":
+            decision.pop("evidence")
+            decision["metadata_evidence"] = ["reads"]
+    parsed = ReviewDraft.model_validate(payload)
+    reviewer.validate_review(parsed, original)
+    scope_decision = next(d for d in parsed.decisions if d.target == "scope")
+    assert scope_decision.evidence == []
+    assert scope_decision.metadata_evidence == ["reads"]
+
+    # finding:0 的未读引用仍必须严格报错，不能被静默放行。
+    for decision in payload["decisions"]:
+        if decision["target"] == "finding:0":
+            decision["evidence"] = [{"evidence_id": item["id"], "start_line": 1, "end_line": 4}]
+    bad = ReviewDraft.model_validate(payload)
+    with pytest.raises(ValueError, match="未被工具实际读取"):
+        reviewer.validate_review(bad, original)

@@ -569,6 +569,18 @@ class AnalysisRunner:
         self.check()
         return reply, original
 
+    def _review_call_reserve(self):
+        cap = self.budget["max_model_calls"]
+        if (
+            cap is None
+            or cap < 10
+            or self.configuration.get("report_version") != "2"
+            or not self.configuration.get("report_review", {}).get("enabled")
+        ):
+            return 0
+        # 为一次复核和一次改稿预留 2 次模型调用，避免调查耗尽 15 次上限导致复核或改稿跳过。
+        return 2
+
     def decide(self, state):
         if self.verified_pr:
             return self._decide_pr(state)
@@ -576,11 +588,15 @@ class AnalysisRunner:
         tools = self.gateway.model_tools() if not self.repairs else []
         messages = state["messages"]
         limit = self.budget["max_model_calls"]
+        ci_reserve = 2 + self._review_call_reserve()
         if (
             ci_report
             and tools
             and self.gateway.observed
-            and (self.tool_limit_reached() or limit is not None and self.model_calls >= limit - 2)
+            and (
+                self.tool_limit_reached()
+                or (limit is not None and self.model_calls >= limit - ci_reserve)
+            )
         ):
             tools = []
             messages = [
@@ -824,7 +840,11 @@ class AnalysisRunner:
             return True
         with_evidence = bool(self.gateway.observed)
         cap = self.budget["max_model_calls"]
-        closing_calls = (2 if with_evidence else 1) + int(self.pr_behavior_scan and with_evidence)
+        closing_calls = (
+            (2 if with_evidence else 1)
+            + int(self.pr_behavior_scan and with_evidence)
+            + (self._review_call_reserve() if with_evidence else 0)
+        )
         if cap is not None and cap - self.model_calls <= closing_calls:
             return True
         if self.tool_limit_reached() or self.remaining_time() <= self._pr_time_reserve():

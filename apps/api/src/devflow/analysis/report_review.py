@@ -60,6 +60,7 @@ targets中的每个对象都要给一个意见。keep也必须有依据；不要
 仅need_evidence可请求补查，最多3个只读工具请求，说明要确认什么；不重复请求已读完的范围。
 无法靠本任务材料补足时，降为假设或删除无依据部分，不提出无限补查。
 metadata_evidence只允许引用提供的服务端事实分组，不得用正文中的自称冒充元数据。
+每条decision必须填写evidence（仅限已读行号，禁止把整文件未读范围写入evidence）或metadata_evidence（如scope优先填["reads"]），两项不可同时为空。
 """
 PR_LOCAL_EVIDENCE_REVIEW = (
     "先核对报告给出的同一合法触发在固定版本中的可观察局部结果。"
@@ -144,7 +145,7 @@ class ReviewDecision(ReportContract):
         "other",
     ]
     reason: str = Field(min_length=1, max_length=2500)
-    evidence: list[Citation] = Field(max_length=12)
+    evidence: list[Citation] = Field(default_factory=list, max_length=12)
     metadata_evidence: list[
         Literal[
             "input_version",
@@ -154,12 +155,12 @@ class ReviewDecision(ReportContract):
             "current_versions",
             "reads",
         ]
-    ] = Field(max_length=6)
+    ] = Field(default_factory=list, max_length=6)
 
 
 class ReviewDraft(ReportContract):
     decisions: list[ReviewDecision] = Field(min_length=1, max_length=32)
-    reads: list[ReadRequest] = Field(max_length=3)
+    reads: list[ReadRequest] = Field(default_factory=list, max_length=3)
 
     @model_validator(mode="after")
     def actionable(self):
@@ -359,11 +360,31 @@ class BoundedReportReview:
         if len(set(actual)) != len(actual) or set(actual) != set(expected):
             raise ValueError("复核必须逐一覆盖指定对象，不能缺项或添加对象")
         for decision in review.decisions:
-            validate_citations(
-                original.model_copy(update={"answer_evidence": decision.evidence}),
-                self.gateway,
-                original.task_type,
-            )
+            if decision.target.startswith("finding:"):
+                validate_citations(
+                    original.model_copy(update={"answer_evidence": decision.evidence}),
+                    self.gateway,
+                    original.task_type,
+                )
+                continue
+            valid = []
+            last_error = None
+            for citation in decision.evidence:
+                try:
+                    validate_citations(
+                        original.model_copy(update={"answer_evidence": [citation]}),
+                        self.gateway,
+                        original.task_type,
+                    )
+                    valid.append(citation)
+                except ValueError as exc:
+                    last_error = exc
+            decision.evidence = valid
+            if not decision.evidence and not decision.metadata_evidence:
+                if decision.target == "scope":
+                    decision.metadata_evidence = ["reads"]
+                elif last_error is not None:
+                    raise last_error
         for request in review.reads:
             args = TOOLS[request.tool][0].model_validate(request.arguments)
             if args.repo_id != self.gateway.repo_id:

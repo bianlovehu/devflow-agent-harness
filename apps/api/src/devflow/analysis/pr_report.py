@@ -330,6 +330,14 @@ def read_citation(raw, gateway):
     key = str(ref.evidence_id)
     item = gateway.evidence.get(key)
     if item is None:
+        matched = [
+            eid for eid, entry in gateway.evidence.items() if entry.get("artifact_id") == key
+        ]
+        if matched:
+            return (
+                None,
+                f"引用误填了 artifact_id {key}，请改用该证据的 evidence_id（{'、'.join(matched)}）",
+            )
         return None, f"当前任务缺少证据 {key}"
     start, end = ref.start_line, ref.end_line
     lines = original_lines(item["content"])

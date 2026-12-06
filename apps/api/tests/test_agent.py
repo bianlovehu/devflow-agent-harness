@@ -541,3 +541,54 @@ def test_expired_remaining_task_time_stops_before_model_request():
     with pytest.raises(DomainError) as error:
         AnalysisRunner(model, gateway(), "pr_review", "审查", config(), timeout_seconds=0).run()
     assert error.value.code == "timeout" and not model.calls
+
+
+def test_tool_gateway_exposes_evidence_id_and_diagnoses_artifact_id_confusion():
+    from devflow.analysis.pr_report import read_citation
+    from devflow.analysis.reports import AnalysisReport, validate_citations
+
+    item = evidence("ok\ninstall\nERROR: boom\nexit code 1\n", "log")
+    tools = gateway(item)
+    log_result = tools.execute(
+        "read_log", json.dumps({"repo_id": "registered", "evidence_id": item["id"]})
+    )["data"]
+    assert log_result["evidence_id"] == item["id"]
+    assert log_result["fragments"][0]["evidence_id"] == item["id"]
+
+    direct, err = read_citation(
+        {"evidence_id": item["artifact_id"], "start_line": 1, "end_line": 3}, tools
+    )
+    assert direct is None and "artifact_id" in err and item["id"] in err
+
+    bad = answer(item)
+    bad["findings"][0]["evidence"][0]["evidence_id"] = item["artifact_id"]
+    with pytest.raises(ValueError, match=f"artifact_id.*{item['id']}"):
+        validate_citations(AnalysisReport.model_validate(bad), tools, "pr_review")
+
+
+def test_review_call_reserve_prevents_exploration_from_starving_review():
+    from devflow.analysis.report_review import review_configuration
+
+    item = evidence()
+    tools = gateway(item)
+    tools.observed[item["id"]] = [(1, 2)]
+    cfg = {
+        **config(),
+        "report_version": "2",
+        "pr_report_pipeline": "verified-pr-v1",
+        "report_review": review_configuration(),
+        "budget": {
+            "max_model_calls": 15,
+            "max_tool_calls": 36,
+            "max_total_tokens": 1_000_000,
+            "timeout_seconds": 1200,
+        },
+    }
+    runner = AnalysisRunner(
+        ScriptedModel([]), tools, "pr_review", "审查", cfg, timeout_seconds=1200
+    )
+    assert runner._review_call_reserve() == 2
+    runner.model_calls = 10
+    assert runner._pr_stop_exploring({"messages": [{"role": "user", "content": "hi"}]}, []) is False
+    runner.model_calls = 11
+    assert runner._pr_stop_exploring({"messages": [{"role": "user", "content": "hi"}]}, []) is True

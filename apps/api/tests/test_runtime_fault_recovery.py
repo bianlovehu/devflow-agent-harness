@@ -218,3 +218,46 @@ def test_code_mcp_client_does_not_reconnect_on_contract_mismatch(tmp_path, monke
     assert err.value.code == "mcp_contract_mismatch"
     assert client._reconnects == 0
     assert client._started is True
+
+
+def test_code_mcp_client_allows_read_file_after_search_code_timeouts(tmp_path, monkeypatch):
+    head = "a" * 40
+    worker = SimpleNamespace(
+        settings=Settings(mcp_startup_timeout_seconds=1, mcp_tool_timeout_seconds=0.1),
+        store=SimpleNamespace(root=tmp_path),
+        guard=lambda *_: None,
+    )
+    client = CodeMCPClient(worker, uuid4(), uuid4(), max_reconnects=2)
+
+    class FakePortal:
+        def call(self, fn, payload):
+            tool_name, _args, _timeout, future = payload
+            if tool_name == "repo_read":
+                future.set_result({"ok": True, "tool": "repo_read"})
+
+    def fake_start():
+        if client._owner_future is not None:
+            return
+        client._failure = None
+        client._portal = FakePortal()
+        client._send = SimpleNamespace(send=lambda *_args: None)
+        client._owner_future = SimpleNamespace(done=lambda: False, cancel=lambda: True)
+        client.deadline = time.monotonic() + 10
+        client.info["status"] = "connected"
+        client.info["error_code"] = None
+        client.info["error_message"] = None
+
+    monkeypatch.setattr(client, "start", fake_start)
+    monkeypatch.setattr(client, "close", lambda: None)
+
+    for _ in range(3):
+        with pytest.raises(DomainError) as err:
+            client.call(
+                "search_code",
+                {"repo_id": "repo-taskboard", "commit": head, "query": "needle", "mode": "paths"},
+            )
+        assert err.value.code == "mcp_timeout"
+
+    # search_code 耗尽重连后，read_file 仍可独立重连并成功读取。
+    reply = client.call("read_file", {"repo_id": "repo-taskboard", "commit": head, "path": "a.py"})
+    assert reply == {"ok": True, "tool": "repo_read"}

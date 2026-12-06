@@ -238,16 +238,19 @@ class ToolGateway:
 
     def _descriptor(self, item):
         return {
-            key: item[key]
-            for key in (
-                "id",
-                "source_type",
-                "path",
-                "version",
-                "artifact_id",
-                "start_line",
-                "end_line",
-            )
+            "evidence_id": item["id"],
+            **{
+                key: item[key]
+                for key in (
+                    "id",
+                    "source_type",
+                    "path",
+                    "version",
+                    "artifact_id",
+                    "start_line",
+                    "end_line",
+                )
+            },
         }
 
     def catalog(self):
@@ -279,7 +282,10 @@ class ToolGateway:
             "full_artifact_id": item["artifact_id"],
             "stored_range": [item["start_line"], available_end],
             "source_truncated": item.get("capture_truncated"),
-            "range_note": "next_line 仅表示保存材料的续读位置，不证明原始材料是否截断。",
+            "range_note": (
+                "next_line 仅表示保存材料的续读位置，不证明原始材料是否截断。"
+                "引用请使用 evidence_id，勿填写 full_artifact_id。"
+            ),
         }
 
     def _code_result(self, name, args):
@@ -381,9 +387,13 @@ class ToolGateway:
                 ][:2]
                 # 错误块数量不代表完整日志已被检查。
                 return {
+                    "evidence_id": item["id"],
                     "fragments": fragments,
                     "full_artifact_id": item["artifact_id"],
-                    "note": "错误关键词提取，可能遗漏根因；可切换 lines 按行补查。",
+                    "note": (
+                        "错误关键词提取，可能遗漏根因；可切换 lines 按行补查。"
+                        "引用请使用 evidence_id，勿填写 full_artifact_id。"
+                    ),
                     "next_line": fragments[-1]["end_line"] + 1 if fragments else None,
                 }
         return self._read(item, args.start_line, args.limit)

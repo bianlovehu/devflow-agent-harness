@@ -684,3 +684,40 @@ def test_github_pull_resolves_current_default_branch_only_on_manual_request(cont
         assert row.commit_sha == "a" * 40
         assert fake.calls == ["/repos/owner/project", "/repos/owner/project/commits/main"]
         session.commit()
+
+
+def test_search_projection_cache_avoids_repeated_blob_materialization(context, monkeypatch):
+    sid, _ = prepared(context)
+    reads = {"count": 0}
+    original_read_text = context.store.read_text
+
+    def counted_read_text(key, digest):
+        reads["count"] += 1
+        return original_read_text(key, digest)
+
+    monkeypatch.setattr(context.store, "read_text", counted_read_text)
+    with Session(context.engine) as session:
+        first = service.search(
+            session,
+            "repo-taskboard",
+            sid,
+            "def list_tasks",
+            10,
+            "paths",
+            context.store,
+            context.settings,
+        )
+        first_reads = reads["count"]
+        second = service.search(
+            session,
+            "repo-taskboard",
+            sid,
+            "def list_tasks",
+            10,
+            "paths",
+            context.store,
+            context.settings,
+        )
+        assert first["items"] and second["items"] == first["items"]
+        assert first_reads > 0
+        assert reads["count"] == first_reads

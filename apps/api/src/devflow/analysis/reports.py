@@ -66,7 +66,19 @@ def validate_citations(report, gateway, task_type):
         for citation in citations:
             key = str(citation.evidence_id)
             item = gateway.evidence.get(key)
-            if item is None or not (
+            if item is None:
+                matched = [
+                    eid
+                    for eid, entry in gateway.evidence.items()
+                    if entry.get("artifact_id") == key
+                ]
+                if matched:
+                    raise ValueError(
+                        f"引用误填了 artifact_id {key}，"
+                        f"请改用该证据的 evidence_id（{'、'.join(matched)}）"
+                    )
+                raise ValueError("引用不属于当前任务证据或行号越界")
+            if not (
                 item["start_line"] <= citation.start_line <= citation.end_line <= item["end_line"]
             ):
                 raise ValueError("引用不属于当前任务证据或行号越界")

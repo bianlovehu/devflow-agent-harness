@@ -109,6 +109,8 @@ class CodeMCPClient:
         self.parameters = parameters or launch_parameters(worker, run_id, token)
         self.max_reconnects = max_reconnects
         self._reconnects = 0
+        self._search_recovery_reconnects = 0
+        self._last_timeout_tool = None
         self.info = {
             "backend": BACKEND,
             "contract_version": CONTRACT_VERSION,
@@ -301,13 +303,19 @@ class CodeMCPClient:
         except ValidationError as error:
             raise DomainError(422, "invalid_tool_arguments", "MCP 工具参数不符合 schema") from error
         self.guard()
-        if (
-            self._failure
-            and self._failure.code in {"mcp_timeout", "mcp_start_timeout"}
-            and self._reconnects < self.max_reconnects
-        ):
-            self._reconnects += 1
-            self._reset_for_reconnect()
+        if self._failure and self._failure.code in {"mcp_timeout", "mcp_start_timeout"}:
+            if self._reconnects < self.max_reconnects:
+                self._reconnects += 1
+                self._reset_for_reconnect()
+            elif (
+                name != "search_code"
+                and self._failure.code == "mcp_timeout"
+                and self._last_timeout_tool == "search_code"
+                and self._search_recovery_reconnects < 2
+            ):
+                # search_code 超时耗尽重连上限后，不应连带永久锁死 read_file / list_code_tree。
+                self._search_recovery_reconnects += 1
+                self._reset_for_reconnect()
         self.start()
         if self._failure:
             raise self._failure
@@ -330,19 +338,26 @@ class CodeMCPClient:
             while True:
                 self.guard()
                 if self._failure:
+                    if self._failure.code == "mcp_timeout":
+                        self._last_timeout_tool = name
                     self._owner_future.cancel()
                     raise self._failure
                 remaining = end - time.monotonic()
                 if remaining <= 0:
+                    self._last_timeout_tool = name
                     error = DomainError(504, "mcp_timeout", "代码证据 MCP 调用超过时限")
                     self.fail(error)
                     self._owner_future.cancel()
                     raise error
                 try:
-                    return future.result(timeout=min(0.05, remaining))
+                    result = future.result(timeout=min(0.05, remaining))
+                    self._last_timeout_tool = None
+                    return result
                 except concurrent.futures.TimeoutError:
                     continue
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, DomainError) and error.code == "mcp_timeout":
+                self._last_timeout_tool = name
             if not future.done():
                 self._owner_future.cancel()
             raise

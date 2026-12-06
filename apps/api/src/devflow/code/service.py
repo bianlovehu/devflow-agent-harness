@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import os
 import queue
 import re
 import shutil
@@ -408,6 +409,87 @@ def read_file(session, repo_id, sid, path, start, limit, store):
     }
 
 
+def _load_cached_projection(target, sentinel, manifest, files):
+    if not target.is_dir() or not sentinel.is_file():
+        return None
+    try:
+        cached = json.loads(sentinel.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if cached.get("manifest_sha256") != manifest:
+        return None
+    entries = cached.get("mapping")
+    if not isinstance(entries, dict) or len(entries) != len(files):
+        return None
+    by_path = {row.path: row for row in files}
+    mapping = {}
+    for name, path in entries.items():
+        row = by_path.get(path)
+        if row is None or not (target / name).is_file():
+            return None
+        mapping[name] = row
+    return mapping
+
+
+def _prepare_search_projection(session, sid, meta, files, store, started, search_seconds, guard):
+    manifest = meta.manifest_sha256 or "no-manifest"
+    cache_root = store.root / ".search-cache"
+    cache_key = f"{sid}-{manifest[:16]}"
+    target = cache_root / cache_key
+    sentinel = cache_root / f"{cache_key}.ready.json"
+    if (mapping := _load_cached_projection(target, sentinel, manifest, files)) is not None:
+        return target, mapping
+    cache_root.mkdir(parents=True, exist_ok=True)
+    # 一次性批量加载全部 ArtifactRecord，避免大仓搜索逐文件查库（N+1）触发超时。
+    artifact_ids = [row.artifact_id for row in files if row.artifact_id is not None]
+    artifacts = {}
+    for offset in range(0, len(artifact_ids), 1000):
+        chunk = artifact_ids[offset : offset + 1000]
+        for record in session.scalars(select(ArtifactRecord).where(ArtifactRecord.id.in_(chunk))):
+            artifacts[record.id] = record
+    staging = Path(tempfile.mkdtemp(prefix=f".staging-{sid}-", dir=cache_root))
+    mapping = {}
+    mapping_paths = {}
+    published = False
+    try:
+        for index, row in enumerate(files):
+            guard()
+            if time.monotonic() - started >= search_seconds:
+                raise DomainError(504, "code_search_timeout", "搜索投影准备超时，未执行完整搜索")
+            record = artifacts.get(row.artifact_id)
+            if record is None:
+                raise DomainError(409, "artifact_missing", "代码快照文件制品缺失")
+            content = store.read_text(record.storage_key, record.sha256).removeprefix("\ufeff")
+            name = f"f{index:06d}"
+            (staging / name).write_bytes("\n".join(text_lines(content.encode())).encode())
+            mapping[name] = row
+            mapping_paths[name] = row.path
+        try:
+            os.replace(staging, target)
+            published = True
+        except OSError:
+            if (existing := _load_cached_projection(target, sentinel, manifest, files)) is not None:
+                return target, existing
+            shutil.rmtree(target, ignore_errors=True)
+            os.replace(staging, target)
+            published = True
+        descriptor, temp_sentinel = tempfile.mkstemp(prefix=".ready-", dir=cache_root)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {"manifest_sha256": manifest, "mapping": mapping_paths},
+                    handle,
+                    ensure_ascii=False,
+                )
+            os.replace(temp_sentinel, sentinel)
+        finally:
+            Path(temp_sentinel).unlink(missing_ok=True)
+        return target, mapping
+    finally:
+        if not published:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
 def search(
     session,
     repo_id,
@@ -435,98 +517,91 @@ def search(
         .where(CodeFile.snapshot_id == sid, CodeFile.artifact_id.is_not(None))
         .order_by(CodeFile.path)
     ).all()
-    with tempfile.TemporaryDirectory(prefix="devflow-code-") as directory:
-        mapping = {}
-        for index, row in enumerate(files):
-            guard()
-            if time.monotonic() - started >= search_seconds:
-                raise DomainError(504, "code_search_timeout", "搜索投影准备超时，未执行完整搜索")
-            _, _, content = raw_file(session, repo_id, sid, row.path, store)
-            name = f"f{index:06d}"
-            Path(directory, name).write_bytes("\n".join(text_lines(content.encode())).encode())
-            mapping[name] = row
-        process = subprocess.Popen(
-            [
-                executable,
-                "--json",
-                "--fixed-strings",
-                "--case-sensitive",
-                "--no-config",
-                "--no-ignore",
-                "--hidden",
-                "--sort",
-                "path",
-                "--color",
-                "never",
-                "--encoding",
-                "utf-8",
-                "--",
-                query,
-                ".",
-            ],
-            cwd=directory,
-            shell=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        events = queue.Queue(maxsize=64)
-        stopped = threading.Event()
+    directory, mapping = _prepare_search_projection(
+        session, sid, meta, files, store, started, search_seconds, guard
+    )
+    process = subprocess.Popen(
+        [
+            executable,
+            "--json",
+            "--fixed-strings",
+            "--case-sensitive",
+            "--no-config",
+            "--no-ignore",
+            "--hidden",
+            "--sort",
+            "path",
+            "--color",
+            "never",
+            "--encoding",
+            "utf-8",
+            "--",
+            query,
+            ".",
+        ],
+        cwd=directory,
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    events = queue.Queue(maxsize=64)
+    stopped = threading.Event()
 
-        def reader():
-            try:
-                for line in process.stdout:
-                    while not stopped.is_set():
-                        try:
-                            events.put(line, timeout=0.05)
-                            break
-                        except queue.Full:
-                            pass
-                    if stopped.is_set():
-                        break
-            finally:
+    def reader():
+        try:
+            for line in process.stdout:
                 while not stopped.is_set():
                     try:
-                        events.put(None, timeout=0.05)
+                        events.put(line, timeout=0.05)
                         break
                     except queue.Full:
                         pass
-
-        thread = threading.Thread(target=reader, daemon=True)
-        thread.start()
-        try:
-            while True:
-                guard()
-                remaining = search_seconds - (time.monotonic() - started)
-                if remaining <= 0:
-                    reason = "timeout"
+                if stopped.is_set():
                     break
-                try:
-                    line = events.get(timeout=min(0.1, remaining))
-                except queue.Empty:
-                    continue
-                if line is None:
-                    process.wait(timeout=2)
-                    break
-                event = json.loads(line)
-                if event.get("type") != "match":
-                    continue
-                data = event["data"]
-                row = mapping[Path(data["path"]["text"]).name]
-                if mode == "paths" and any(item[0].path == row.path for item in hits):
-                    continue
-                if len(hits) == limit:
-                    reason = "result_limit"
-                    break
-                hits.append((row, data["line_number"]))
         finally:
-            stopped.set()
-            if process.poll() is None:
-                process.kill()
-            process.wait(timeout=2)
-            thread.join(timeout=2)
-            process.stdout.close()
-        if reason is None and process.returncode not in {0, 1}:
-            raise DomainError(502, "code_search_failed", "ripgrep 未完成搜索")
+            while not stopped.is_set():
+                try:
+                    events.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    pass
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    try:
+        while True:
+            guard()
+            remaining = search_seconds - (time.monotonic() - started)
+            if remaining <= 0:
+                reason = "timeout"
+                break
+            try:
+                line = events.get(timeout=min(0.1, remaining))
+            except queue.Empty:
+                continue
+            if line is None:
+                process.wait(timeout=2)
+                break
+            event = json.loads(line)
+            if event.get("type") != "match":
+                continue
+            data = event["data"]
+            row = mapping[Path(data["path"]["text"]).name]
+            if mode == "paths" and any(item[0].path == row.path for item in hits):
+                continue
+            if len(hits) == limit:
+                reason = "result_limit"
+                break
+            hits.append((row, data["line_number"]))
+    finally:
+        stopped.set()
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=2)
+        thread.join(timeout=2)
+        process.stdout.close()
+    if reason is None and process.returncode not in {0, 1}:
+        raise DomainError(502, "code_search_failed", "ripgrep 未完成搜索")
     items = []
     for row, number in hits:
         guard()

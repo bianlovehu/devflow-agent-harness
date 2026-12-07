@@ -26,28 +26,33 @@ export function ReportReview({ review }: { review?: Review | null }) {
         <p className="source-warning">报告已修改，修改后的内容没有再次复核。</p>
       )}
       <ul>
-        {review.decisions.map((decision) => (
-          <li key={decision.target}>
-            <strong>
-              {reviewTarget(decision.target)} · {reviewAction(decision.action)}
-            </strong>
-            <p>{decision.reason}</p>
-            {decision.evidence.length > 0 && (
-              <p>
-                依据：
-                {decision.evidence
-                  .map(
-                    (c) =>
-                      `材料 ${c.evidence_id.slice(0, 8)}，第${c.start_line}—${c.end_line}行`,
-                  )
-                  .join("；")}
-              </p>
-            )}
-            {decision.metadata_evidence.length > 0 && (
-              <p>同时对照了服务端的输入与读取记录。</p>
-            )}
-          </li>
-        ))}
+        {review.decisions.map((decision) => {
+          const evidence = decision.evidence ?? [];
+          const metadataEvidence = decision.metadata_evidence ?? [];
+          return (
+            <li key={decision.target}>
+              <strong>
+                {reviewTarget(decision.target)} ·{" "}
+                {reviewAction(decision.action)}
+              </strong>
+              <p>{decision.reason}</p>
+              {evidence.length > 0 && (
+                <p>
+                  依据：
+                  {evidence
+                    .map(
+                      (c) =>
+                        `材料 ${c.evidence_id.slice(0, 8)}，第${c.start_line}—${c.end_line}行`,
+                    )
+                    .join("；")}
+                </p>
+              )}
+              {metadataEvidence.length > 0 && (
+                <p>同时对照了服务端的输入与读取记录。</p>
+              )}
+            </li>
+          );
+        })}
       </ul>
       <details>
         <summary>查看补查记录</summary>

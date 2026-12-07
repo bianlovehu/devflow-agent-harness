@@ -2528,9 +2528,9 @@ export interface components {
         | "calculation"
         | "other";
       /** Evidence */
-      evidence: components["schemas"]["Citation"][];
+      evidence?: components["schemas"]["Citation"][];
       /** Metadata Evidence */
-      metadata_evidence: (
+      metadata_evidence?: (
         | "input_version"
         | "resources"
         | "collection_complete"
